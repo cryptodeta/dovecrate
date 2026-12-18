@@ -57,7 +57,7 @@ impl AclRight {
         }
     }
 
-    /// Parses a single RFC 4314 right character (legacy c and d expand via AclRights::parse_chars).
+    /// Parses a single RFC 4314 right character (legacy c and d expand via `AclRights::parse_chars`).
     pub const fn from_char(c: char) -> Option<Self> {
         match c {
             'l' => Some(Self::Lookup),

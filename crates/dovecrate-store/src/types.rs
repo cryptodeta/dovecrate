@@ -229,9 +229,9 @@ pub struct SieveScriptRecord {
 /// Result of a CONDSTORE UNCHANGEDSINCE flag update (RFC 7162 section 3.1.3).
 #[derive(Debug, Clone, Default)]
 pub struct ConditionalStoreResult {
-    /// Messages whose flags were updated because their MODSEQ was <= unchanged_since.
+    /// Messages whose flags were updated because their MODSEQ was <= `unchanged_since`.
     pub updated: Vec<MessageMeta>,
-    /// UIDs whose MODSEQ exceeded unchanged_since and were therefore NOT modified.
+    /// UIDs whose MODSEQ exceeded `unchanged_since` and were therefore NOT modified.
     pub modified_uids: Vec<u32>,
 }
 

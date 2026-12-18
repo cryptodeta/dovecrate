@@ -3,7 +3,7 @@ use thiserror::Error;
 /// Result alias for storage operations.
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Errors returned by MailStore and BlobStore implementations.
+/// Errors returned by `MailStore` and `BlobStore` implementations.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("account not found: {0}")]

@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dovecrate_store::{
     split_headers_and_body, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta,
+    MetricProtocol, MetricsRegistry,
 };
 use rustls::ServerConfig;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
@@ -35,6 +36,7 @@ pub struct Pop3Config {
     pub implicit_tls: bool,
     pub io_timeout: Duration,
     pub max_line_bytes: usize,
+    pub metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl Default for Pop3Config {
@@ -46,6 +48,7 @@ impl Default for Pop3Config {
             implicit_tls: false,
             io_timeout: Duration::from_secs(300),
             max_line_bytes: 8 * 1024,
+            metrics: None,
         }
     }
 }
@@ -94,6 +97,10 @@ impl<S: MailStore + 'static> Pop3Server<S> {
                     let config = self.config.clone();
                     let span = info_span!("pop3_session", %peer, implicit_tls = config.implicit_tls);
                     tasks.spawn(async move {
+                        let _session_guard = config
+                            .metrics
+                            .as_ref()
+                            .map(|m| m.track_session(MetricProtocol::Pop3));
                         if let Err(err) = handle_pop3_session(stream, store, config).await {
                             warn!(error = %err, "POP3 session ended with error");
                         }
@@ -330,7 +337,11 @@ async fn handle_pop3_session<S: MailStore>(
                     .await?;
                     continue;
                 };
-                if store.authenticate(&user, rest).await.unwrap_or(false) {
+                let auth_ok = store.authenticate(&user, rest).await.unwrap_or(false);
+                if let Some(m) = &config.metrics {
+                    m.record_auth(MetricProtocol::Pop3, auth_ok);
+                }
+                if auth_ok {
                     match open_inbox(&store, &user).await {
                         Ok(state) => {
                             let msg = format!(

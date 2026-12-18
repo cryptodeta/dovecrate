@@ -20,7 +20,7 @@ pub struct SieveMessage {
 }
 
 impl SieveMessage {
-    /// Builds a SieveMessage from raw RFC 5322 bytes.
+    /// Builds a `SieveMessage` from raw RFC 5322 bytes.
     pub fn from_raw(raw: &[u8]) -> Self {
         let parsed = parse_headers(raw);
         Self {
@@ -247,7 +247,7 @@ fn eval_block(
                 return;
             }
             Command::FileInto(mailbox) => {
-                actions.push(SieveAction::FileInto(state.expand(mailbox)))
+                actions.push(SieveAction::FileInto(state.expand(mailbox)));
             }
             Command::Redirect(addr) => actions.push(SieveAction::Redirect(state.expand(addr))),
             Command::Reject(reason) => actions.push(SieveAction::Reject(state.expand(reason))),

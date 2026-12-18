@@ -12,8 +12,8 @@ use dovecrate_fts::FtsIndex;
 use dovecrate_sieve::{ImapSieveCause, ImapSieveEngine, ImapSieveEvent};
 use dovecrate_store::{
     extract_header_fields, extract_mime_part, split_headers_and_body, AclRight, AppendRequest,
-    Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, ParsedMime, StoreEvent,
-    ALL_STANDARD_RIGHTS,
+    Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, MetricProtocol,
+    MetricsRegistry, ParsedMime, StoreEvent, ALL_STANDARD_RIGHTS,
 };
 use rustls::ServerConfig;
 use tokio::io::{
@@ -50,6 +50,7 @@ pub struct ImapConfig {
     pub max_literal_bytes: usize,
     pub oauth2_verifier: Option<Arc<dyn OAuth2Verifier>>,
     pub imapsieve: Option<Arc<ImapSieveEngine>>,
+    pub metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl Default for ImapConfig {
@@ -65,6 +66,7 @@ impl Default for ImapConfig {
             max_literal_bytes: 50 * 1024 * 1024,
             oauth2_verifier: None,
             imapsieve: None,
+            metrics: None,
         }
     }
 }
@@ -115,6 +117,10 @@ impl<S: MailStore + 'static> ImapServer<S> {
                     let config = self.config.clone();
                     let span = info_span!("imap_session", %peer, implicit_tls = config.implicit_tls);
                     tasks.spawn(async move {
+                        let _session_guard = config
+                            .metrics
+                            .as_ref()
+                            .map(|m| m.track_session(MetricProtocol::Imap));
                         if let Err(err) = handle_imap_session(stream, store, fts, config).await {
                             warn!(error = %err, "IMAP session ended with error");
                         }
@@ -361,11 +367,17 @@ pub async fn handle_imap_session<S: MailStore>(
                     .await
                     .unwrap_or(false)
                 {
+                    if let Some(m) = &config.metrics {
+                        m.record_auth(MetricProtocol::Imap, true);
+                    }
                     state.account = Some(args[0].to_ascii_lowercase());
                     let caps = capabilities_str(&config, state.is_tls);
                     let resp = format!("{tag} OK [CAPABILITY {caps}] LOGIN completed\r\n");
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                 } else {
+                    if let Some(m) = &config.metrics {
+                        m.record_auth(MetricProtocol::Imap, false);
+                    }
                     let resp = format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                 }
@@ -800,7 +812,7 @@ pub async fn handle_imap_session<S: MailStore>(
                             if let Ok(shared_boxes) = store.list_shared_mailboxes(account).await {
                                 for smb in shared_boxes {
                                     let full_name = format!("Shared/{}/{}", smb.account, smb.name);
-                                    if mailbox_matches_pattern(&full_name, &pattern) {
+                                    if mailbox_matches_pattern(&full_name, pattern) {
                                         out.push_str(&format!(
                                             "* LIST () \"/\" \"{full_name}\"\r\n"
                                         ));
@@ -1317,10 +1329,16 @@ async fn handle_append<S: MailStore>(
         .await
     {
         Ok(meta) => {
+            if let Some(m) = &config.metrics {
+                m.record_message_appended();
+            }
             if let Some(index) = fts {
                 let _ = index.index_raw_message(account, meta.mailbox_id, meta.uid, &raw);
             }
             if let Some(engine) = &config.imapsieve {
+                if let Some(m) = &config.metrics {
+                    m.record_sieve_execution();
+                }
                 let _ = engine
                     .handle_event(&ImapSieveEvent {
                         account: account.to_string(),

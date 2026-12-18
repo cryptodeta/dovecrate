@@ -6,6 +6,7 @@
 //! - Shared mailbox namespace path parser (Shared/<owner>/<mailbox>)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -17,7 +18,7 @@ use crate::parser::{parse_paren_list, resolve_sequence_set};
 /// Async verifier for SASL AUTHENTICATE XOAUTH2 bearer tokens.
 #[async_trait]
 pub trait OAuth2Verifier: Send + Sync + std::fmt::Debug {
-    /// Returns true if bearer_token is valid for account.
+    /// Returns true if `bearer_token` is valid for account.
     async fn verify(&self, account: &str, bearer_token: &str) -> bool;
 }
 
@@ -33,7 +34,7 @@ impl StaticOAuth2Verifier {
         Self::default()
     }
 
-    /// Registers an allowed (account, bearer_token) pair.
+    /// Registers an allowed (account, `bearer_token`) pair.
     #[must_use]
     pub fn with_token(mut self, account: impl Into<String>, token: impl Into<String>) -> Self {
         self.tokens
@@ -129,7 +130,7 @@ pub struct EsearchOptions {
     pub all: bool,
 }
 
-/// Parses optional RETURN (...) prefix from SEARCH tokens, returning (options, remaining_tokens).
+/// Parses optional RETURN (...) prefix from SEARCH tokens, returning (options, `remaining_tokens`).
 pub fn split_esearch_return(tokens: &[String]) -> (EsearchOptions, &[String]) {
     if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("RETURN") {
         let items = parse_paren_list(&tokens[1]);
@@ -156,11 +157,11 @@ pub fn split_esearch_return(tokens: &[String]) -> (EsearchOptions, &[String]) {
 }
 
 /// Evaluates full RFC 9051 IMAP SEARCH criteria against messages, using Tantivy FTS for TEXT/BODY when available.
-pub fn eval_imap_search(
+pub fn eval_imap_search<S: std::hash::BuildHasher>(
     account: &str,
     mailbox_id: MailboxId,
     messages: &[MessageMeta],
-    bodies: &HashMap<u32, String>,
+    bodies: &HashMap<u32, String, S>,
     fts: Option<&FtsIndex>,
     tokens: &[String],
 ) -> Vec<u32> {
@@ -193,15 +194,19 @@ pub fn eval_imap_search(
         .collect()
 }
 
-struct SearchCtx<'a> {
+struct SearchCtx<'a, S: std::hash::BuildHasher> {
     account: &'a str,
     mailbox_id: MailboxId,
     messages: &'a [MessageMeta],
-    bodies: &'a HashMap<u32, String>,
+    bodies: &'a HashMap<u32, String, S>,
     fts: Option<&'a FtsIndex>,
 }
 
-fn eval_one_criterion(ctx: &SearchCtx<'_>, tokens: &[String], pos: &mut usize) -> HashSet<u32> {
+fn eval_one_criterion<S: std::hash::BuildHasher>(
+    ctx: &SearchCtx<'_, S>,
+    tokens: &[String],
+    pos: &mut usize,
+) -> HashSet<u32> {
     let all_uids: HashSet<u32> = ctx.messages.iter().map(|m| m.uid).collect();
     let Some(tok) = tokens.get(*pos) else {
         return all_uids;
@@ -534,18 +539,15 @@ pub fn eval_imap_thread(
             let key = normalize_subject(&m.headers.subject);
             groups.entry(key).or_default().push(id_of(m.uid));
         }
-        return groups
-            .into_values()
-            .map(|ids| {
-                let joined = ids
-                    .into_iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("({joined})")
-            })
-            .collect::<Vec<_>>()
-            .join("");
+        return groups.into_values().fold(String::new(), |mut acc, ids| {
+            let joined = ids
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = write!(acc, "({joined})");
+            acc
+        });
     }
 
     // REFERENCES threading (RFC 5256 section 3): group by root Message-ID / In-Reply-To chain
@@ -572,18 +574,15 @@ pub fn eval_imap_thread(
         threads.entry(root).or_default().push(id_of(m.uid));
     }
 
-    threads
-        .into_values()
-        .map(|ids| {
-            let joined = ids
-                .into_iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("({joined})")
-        })
-        .collect::<Vec<_>>()
-        .join("")
+    threads.into_values().fold(String::new(), |mut acc, ids| {
+        let joined = ids
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = write!(acc, "({joined})");
+        acc
+    })
 }
 
 fn normalize_subject(raw: &str) -> String {

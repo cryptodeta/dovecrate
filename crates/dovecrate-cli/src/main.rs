@@ -14,7 +14,7 @@ use dovecrate_lmtp::{LmtpConfig, LmtpServer};
 use dovecrate_pop3::{Pop3Config, Pop3Server};
 use dovecrate_sieve::{parse_script, ManageSieveConfig, ManageSieveServer};
 use dovecrate_store::{
-    load_tls_server_config, FsBlobStore, InMemoryMailStore, MailStore, PgMailStore,
+    load_tls_server_config, FsBlobStore, InMemoryMailStore, MailStore, MetricsRegistry, PgMailStore,
 };
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -136,6 +136,7 @@ async fn serve_with_store<S: MailStore + 'static>(
     }
 
     let shutdown = CancellationToken::new();
+    let metrics = MetricsRegistry::new();
     let mut handles = Vec::new();
 
     if cfg.imap.enabled {
@@ -148,6 +149,7 @@ async fn serve_with_store<S: MailStore + 'static>(
                 hostname: cfg.imap.hostname.clone(),
                 tls_config: tls_config.clone(),
                 implicit_tls: false,
+                metrics: Some(Arc::clone(&metrics)),
                 ..ImapConfig::default()
             },
         );
@@ -192,6 +194,7 @@ async fn serve_with_store<S: MailStore + 'static>(
                 hostname: cfg.pop3.hostname.clone(),
                 tls_config: tls_config.clone(),
                 implicit_tls: false,
+                metrics: Some(Arc::clone(&metrics)),
                 ..Pop3Config::default()
             },
         );
@@ -235,6 +238,7 @@ async fn serve_with_store<S: MailStore + 'static>(
                 bind_addr: cfg.lmtp.bind,
                 hostname: cfg.lmtp.hostname.clone(),
                 max_message_size: cfg.lmtp.max_message_size,
+                metrics: Some(Arc::clone(&metrics)),
                 ..LmtpConfig::default()
             },
         );
@@ -253,6 +257,7 @@ async fn serve_with_store<S: MailStore + 'static>(
             ManageSieveConfig {
                 bind_addr: cfg.managesieve.bind,
                 tls_config: tls_config.clone(),
+                metrics: Some(Arc::clone(&metrics)),
                 ..ManageSieveConfig::default()
             },
         );
@@ -266,11 +271,14 @@ async fn serve_with_store<S: MailStore + 'static>(
 
     if cfg.jmap.enabled {
         let listener = TcpListener::bind(cfg.jmap.bind).await?;
-        let app = dovecrate_jmap::router(dovecrate_jmap::JmapState::new(
-            Arc::clone(&store),
-            Some(Arc::clone(&fts)),
-            cfg.jmap.base_url.clone(),
-        ));
+        let app = dovecrate_jmap::router(
+            dovecrate_jmap::JmapState::new(
+                Arc::clone(&store),
+                Some(Arc::clone(&fts)),
+                cfg.jmap.base_url.clone(),
+            )
+            .with_metrics(Arc::clone(&metrics)),
+        );
         let token = shutdown.clone();
         info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");
         handles.push(tokio::spawn(async move {

@@ -15,7 +15,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use dovecrate_fts::FtsIndex;
 use dovecrate_sieve::{evaluate, parse_script, SieveAction, SieveMessage, VacationTracker};
-use dovecrate_store::{AppendRequest, Flag, MailStore, StoreError};
+use dovecrate_store::{
+    AppendRequest, Flag, MailStore, MetricProtocol, MetricsRegistry, StoreError,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -30,6 +32,7 @@ pub struct LmtpConfig {
     pub max_message_size: usize,
     pub max_line_bytes: usize,
     pub io_timeout: Duration,
+    pub metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl Default for LmtpConfig {
@@ -40,6 +43,7 @@ impl Default for LmtpConfig {
             max_message_size: 50 * 1024 * 1024,
             max_line_bytes: 16 * 1024,
             io_timeout: Duration::from_secs(300),
+            metrics: None,
         }
     }
 }
@@ -93,6 +97,10 @@ impl<S: MailStore + 'static> LmtpServer<S> {
                     let config = self.config.clone();
                     let span = info_span!("lmtp_session", %peer);
                     tasks.spawn(async move {
+                        let _session_guard = config
+                            .metrics
+                            .as_ref()
+                            .map(|m| m.track_session(MetricProtocol::Lmtp));
                         if let Err(err) = handle_lmtp_session(stream, store, fts, vacation, config).await {
                             warn!(error = %err, "LMTP session ended with error");
                         }
@@ -262,6 +270,7 @@ async fn handle_lmtp_session<S: MailStore>(
                         &store,
                         fts.as_deref(),
                         &vacation,
+                        config.metrics.as_deref(),
                         mail_from.as_deref().unwrap_or(""),
                         rcpt,
                         raw.clone(),
@@ -297,6 +306,7 @@ async fn deliver_to_recipient<S: MailStore>(
     store: &Arc<S>,
     fts: Option<&FtsIndex>,
     vacation: &VacationTracker,
+    metrics: Option<&MetricsRegistry>,
     envelope_sender: &str,
     raw_recipient: &str,
     raw: Bytes,
@@ -316,6 +326,9 @@ async fn deliver_to_recipient<S: MailStore>(
         if let Ok(script) = parse_script(&script_rec.source) {
             let sieve_msg =
                 SieveMessage::from_raw(&raw).with_envelope(envelope_sender, raw_recipient);
+            if let Some(m) = metrics {
+                m.record_sieve_execution();
+            }
             let actions = evaluate(&script, &sieve_msg);
             let mut explicit_folder = None;
             let mut discarded = false;
@@ -398,6 +411,9 @@ async fn deliver_to_recipient<S: MailStore>(
         .await
     {
         Ok(meta) => {
+            if let Some(m) = metrics {
+                m.record_message_delivered();
+            }
             if let Some(index) = fts {
                 if let Err(err) =
                     index.index_raw_message(recipient, meta.mailbox_id, meta.uid, &raw)
@@ -554,7 +570,7 @@ mod tests {
     }
 }
 
-/// Splits RFC 5233 plus-addressed recipient (local+detail@domain) into (base_account, Some(detail)).
+/// Splits RFC 5233 plus-addressed recipient (local+detail@domain) into (`base_account`, Some(detail)).
 /// If the exact address exists as an account, it takes precedence over subaddress fallback.
 async fn resolve_recipient_account<S: MailStore>(
     store: &Arc<S>,

@@ -100,7 +100,7 @@ pub enum Test {
         sources: Vec<String>,
         keys: Vec<String>,
     },
-    /// RFC 5183 / RFC 6785 IMAPSieve environment test.
+    /// RFC 5183 / RFC 6785 `IMAPSieve` environment test.
     Environment {
         match_type: MatchType,
         name: String,

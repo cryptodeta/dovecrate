@@ -196,7 +196,7 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         new_name: &str,
     ) -> StoreResult<()>;
 
-    /// Updates flags only on UIDs whose current MODSEQ is <= unchanged_since (RFC 7162 CONDSTORE).
+    /// Updates flags only on UIDs whose current MODSEQ is <= `unchanged_since` (RFC 7162 CONDSTORE).
     async fn update_flags_unchangedsince(
         &self,
         account: &str,
@@ -206,7 +206,7 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         unchanged_since: u64,
     ) -> StoreResult<ConditionalStoreResult>;
 
-    /// Lists UIDs expunged from a mailbox at MODSEQ > since_modseq (RFC 7162 QRESYNC).
+    /// Lists UIDs expunged from a mailbox at MODSEQ > `since_modseq` (RFC 7162 QRESYNC).
     async fn list_vanished_since(
         &self,
         account: &str,
@@ -234,7 +234,7 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         identifier: &str,
     ) -> StoreResult<()>;
 
-    /// Computes the effective RFC 4314 rights requester holds on mailbox_id.
+    /// Computes the effective RFC 4314 rights requester holds on `mailbox_id`.
     async fn my_rights(&self, requester: &str, mailbox_id: MailboxId) -> StoreResult<AclRights>;
 
     /// Lists mailboxes owned by other accounts where requester has lookup (l) right.

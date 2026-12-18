@@ -28,7 +28,7 @@ use chrono::Utc;
 use dovecrate_fts::{FtsIndex, FtsQuery};
 use dovecrate_store::{
     AppendRequest, BlobStore, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId,
-    MemoryBlobStore, MessageMeta, ParsedMime, StoreEvent,
+    MemoryBlobStore, MessageMeta, MetricProtocol, MetricsRegistry, ParsedMime, StoreEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -42,7 +42,7 @@ pub const CAP_CORE: &str = "urn:ietf:params:jmap:core";
 pub const CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
-/// Outbound message payload handed to a SubmissionTransport by EmailSubmission/set.
+/// Outbound message payload handed to a `SubmissionTransport` by EmailSubmission/set.
 #[derive(Debug, Clone)]
 pub struct SubmissionRequest {
     pub account: String,
@@ -67,6 +67,7 @@ pub struct JmapState<S: MailStore> {
     pub base_url: String,
     pub blobs: Arc<MemoryBlobStore>,
     pub submission_transport: Option<Arc<dyn SubmissionTransport>>,
+    pub metrics: Arc<MetricsRegistry>,
 }
 
 impl<S: MailStore> JmapState<S> {
@@ -78,13 +79,21 @@ impl<S: MailStore> JmapState<S> {
             base_url: base_url.into(),
             blobs: Arc::new(MemoryBlobStore::new()),
             submission_transport: None,
+            metrics: MetricsRegistry::new(),
         }
     }
 
-    /// Attaches an outbound SubmissionTransport for EmailSubmission/set.
+    /// Attaches an outbound `SubmissionTransport` for `EmailSubmission/set`.
     #[must_use]
     pub fn with_submission_transport(mut self, transport: Arc<dyn SubmissionTransport>) -> Self {
         self.submission_transport = Some(transport);
+        self
+    }
+
+    /// Attaches a shared `MetricsRegistry` exposed on `GET /metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
+        self.metrics = metrics;
         self
     }
 }
@@ -97,13 +106,17 @@ impl<S: MailStore> Clone for JmapState<S> {
             base_url: self.base_url.clone(),
             blobs: Arc::clone(&self.blobs),
             submission_transport: self.submission_transport.clone(),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
 
-/// Builds an axum Router exposing /.well-known/jmap, /jmap, blob upload/download, and EventSource push.
+/// Builds an axum Router exposing `/healthz`, `/metrics`, `/.well-known/jmap`, `/jmap`,
+/// blob upload/download, and `EventSource` push.
 pub fn router<S: MailStore + 'static>(state: JmapState<S>) -> Router {
     Router::new()
+        .route("/healthz", get(get_healthz::<S>))
+        .route("/metrics", get(get_metrics::<S>))
         .route("/.well-known/jmap", get(get_session::<S>))
         .route("/jmap", post(post_jmap::<S>))
         .route("/jmap/upload/:account_id", post(upload_blob::<S>))
@@ -220,12 +233,38 @@ async fn get_session<S: MailStore>(
     (StatusCode::OK, Json(body)).into_response()
 }
 
+async fn get_healthz<S: MailStore>(State(_state): State<JmapState<S>>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "dovecrate",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    )
+}
+
+async fn get_metrics<S: MailStore>(State(state): State<JmapState<S>>) -> impl IntoResponse {
+    let fts_docs = state.fts.as_deref().map(FtsIndex::num_docs);
+    let body = state.metrics.render_prometheus(fts_docs);
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
 async fn post_jmap<S: MailStore>(
     State(state): State<JmapState<S>>,
     headers: HeaderMap,
     Json(req): Json<JmapRequest>,
 ) -> impl IntoResponse {
+    let _session_guard = state.metrics.track_session(MetricProtocol::Jmap);
     let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+        state.metrics.record_auth(MetricProtocol::Jmap, false);
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
@@ -234,6 +273,7 @@ async fn post_jmap<S: MailStore>(
             .into_response();
     };
 
+    state.metrics.record_auth(MetricProtocol::Jmap, true);
     let mut responses: Vec<(String, Value, String)> = Vec::with_capacity(req.method_calls.len());
 
     for (method, raw_args, call_id) in req.method_calls {
@@ -280,7 +320,7 @@ async fn post_jmap<S: MailStore>(
                 handle_email_import(
                     &*state.store,
                     state.fts.as_deref(),
-                    &*state.blobs,
+                    &state.blobs,
                     &account,
                     &args,
                 )
@@ -1594,7 +1634,7 @@ async fn download_blob<S: MailStore>(
         .into_response()
 }
 
-/// RFC 8620 section 7.3 EventSource Push endpoint streaming live StateChange SSE events.
+/// RFC 8620 section 7.3 `EventSource` Push endpoint streaming live `StateChange` SSE events.
 async fn event_source<S: MailStore + 'static>(
     State(state): State<JmapState<S>>,
     headers: HeaderMap,

@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders, PartType};
 use serde::{Deserialize, Serialize};
 
-use crate::headers::{parse_headers, split_headers_and_body};
+use crate::headers::{
+    decode_charset_bytes, decode_rfc2047, decode_rfc2231_params, parse_headers_with_limits,
+    split_headers_and_body, MimeLimits,
+};
 
 /// Parsed RFC 5322 email address for IMAP ENVELOPE and JMAP Email/get.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +25,7 @@ impl EmailAddress {
             |(m, h)| (m.to_string(), h.to_string()),
         );
         Some(Self {
-            name: addr.name().map(str::to_string),
+            name: addr.name().map(decode_rfc2047),
             mailbox,
             host,
             email,
@@ -71,21 +74,39 @@ pub struct ParsedMime {
 }
 
 impl ParsedMime {
-    /// Parses raw RFC 5322 / MIME bytes into structured headers, bodies, and attachments.
+    /// Parses raw RFC 5322 / MIME bytes into structured headers, bodies, and attachments
+    /// using default `DoS` bounds (`MimeLimits::default()`).
     pub fn parse(raw: &[u8]) -> Self {
-        let fallback_headers = parse_headers(raw);
-        let Some(msg) = MessageParser::default().parse(raw) else {
-            return Self {
+        Self::parse_with_limits(raw, &MimeLimits::default())
+    }
+
+    /// Parses raw RFC 5322 / MIME bytes with explicit `DoS` bounds (max depth, max parts,
+    /// max headers, max header line length, and charset/malformed-boundary recovery).
+    pub fn parse_with_limits(raw: &[u8], limits: &MimeLimits) -> Self {
+        let bounded = &raw[..raw.len().min(limits.max_raw_bytes)];
+        let fallback_headers = parse_headers_with_limits(bounded, limits);
+        let declared_charset = fallback_headers
+            .content_type
+            .as_deref()
+            .and_then(|ct| decode_rfc2231_params(ct).remove("charset"));
+
+        let Some(msg) = MessageParser::default().parse(bounded) else {
+            let mut recovered = Self {
                 message_id: fallback_headers.message_id,
                 in_reply_to: fallback_headers.in_reply_to,
                 subject: fallback_headers.subject,
                 date: fallback_headers.date,
-                text_body: Some(
-                    String::from_utf8_lossy(split_headers_and_body(raw).1).into_owned(),
-                ),
                 all_headers: fallback_headers.all,
                 ..Self::default()
             };
+            recover_malformed_body(
+                bounded,
+                fallback_headers.content_type.as_deref(),
+                declared_charset.as_deref(),
+                limits,
+                &mut recovered,
+            );
+            return recovered;
         };
 
         let from = extract_addresses(msg.from());
@@ -119,14 +140,43 @@ impl ParsedMime {
 
         let subject = msg
             .subject()
-            .map(str::to_string)
+            .map(decode_rfc2047)
+            .filter(|s| !s.is_empty())
             .unwrap_or(fallback_headers.subject);
 
-        let text_body = msg.body_text(0).map(std::borrow::Cow::into_owned);
-        let html_body = msg.body_html(0).map(std::borrow::Cow::into_owned);
+        let mut text_body = msg.body_text(0).map(std::borrow::Cow::into_owned);
+        let mut html_body = msg.body_html(0).map(std::borrow::Cow::into_owned);
+
+        // If mail-parser produced replacement chars or empty text on a legacy charset body,
+        // apply our explicit Windows-1252 / Latin-1 / fallback charset decoder.
+        if text_body.is_none() && html_body.is_none() {
+            let mut recovered = Self::default();
+            recover_malformed_body(
+                bounded,
+                fallback_headers.content_type.as_deref(),
+                declared_charset.as_deref(),
+                limits,
+                &mut recovered,
+            );
+            text_body = recovered.text_body;
+            html_body = recovered.html_body;
+        } else if let Some(ref cs) = declared_charset {
+            let cs_low = cs.to_ascii_lowercase();
+            if matches!(
+                cs_low.as_str(),
+                "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" | "latin-1"
+            ) {
+                if let Some(ref t) = text_body {
+                    if t.contains('\u{FFFD}') {
+                        let (_, raw_body) = split_headers_and_body(bounded);
+                        text_body = Some(decode_charset_bytes(raw_body, Some(cs)));
+                    }
+                }
+            }
+        }
 
         let mut attachments = Vec::new();
-        for (idx, part) in msg.attachments().enumerate() {
+        for (idx, part) in msg.attachments().take(limits.max_parts).enumerate() {
             let content_type = part.content_type().map_or_else(
                 || "application/octet-stream".to_string(),
                 |ct| match ct.subtype() {
@@ -134,7 +184,7 @@ impl ParsedMime {
                     None => ct.ctype().to_string(),
                 },
             );
-            let filename = part.attachment_name().map(str::to_string);
+            let filename = extract_part_filename(part);
             let content_id = part.content_id().map(str::to_string);
             let disposition = part.content_disposition().map(|d| d.ctype().to_string());
             attachments.push(AttachmentMeta {
@@ -145,6 +195,26 @@ impl ParsedMime {
                 content_id,
                 disposition,
             });
+        }
+
+        // If mail-parser failed to see attachments due to truncated/malformed boundaries,
+        // recover bounded attachments from the raw multipart stream.
+        if attachments.is_empty() {
+            if let Some(ct) = fallback_headers.content_type.as_deref() {
+                if ct.to_ascii_lowercase().starts_with("multipart/") {
+                    let mut recovered = Self::default();
+                    recover_malformed_body(
+                        bounded,
+                        Some(ct),
+                        declared_charset.as_deref(),
+                        limits,
+                        &mut recovered,
+                    );
+                    if !recovered.attachments.is_empty() {
+                        attachments = recovered.attachments;
+                    }
+                }
+            }
         }
 
         Self {
@@ -216,10 +286,13 @@ impl ParsedMime {
         collapsed.chars().take(256).collect()
     }
 
-    /// Computes an RFC 3501 / RFC 9051 IMAP BODYSTRUCTURE S-expression directly from raw RFC 5322 bytes.
+    /// Computes an RFC 3501 / RFC 9051 IMAP BODYSTRUCTURE S-expression directly from raw RFC 5322 bytes
+    /// with strict nesting-depth and part-count `DoS` bounds.
     pub fn imap_bodystructure(raw: &[u8]) -> String {
-        let Some(msg) = MessageParser::default().parse(raw) else {
-            let (_, body) = split_headers_and_body(raw);
+        let limits = MimeLimits::default();
+        let bounded = &raw[..raw.len().min(limits.max_raw_bytes)];
+        let Some(msg) = MessageParser::default().parse(bounded) else {
+            let (_, body) = split_headers_and_body(bounded);
             let lines = body.iter().filter(|&&b| b == b'\n').count();
             return format!(
                 "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {} {})",
@@ -229,7 +302,7 @@ impl ParsedMime {
         };
 
         if msg.parts.is_empty() {
-            let (_, body) = split_headers_and_body(raw);
+            let (_, body) = split_headers_and_body(bounded);
             let lines = body.iter().filter(|&&b| b == b'\n').count();
             return format!(
                 "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {} {})",
@@ -238,13 +311,208 @@ impl ParsedMime {
             );
         }
 
-        format_part_bodystructure(&msg, 0)
+        let mut remaining_parts = limits.max_parts;
+        format_part_bodystructure(&msg, 0, 0, limits.max_nesting_depth, &mut remaining_parts)
     }
 }
 
-fn format_part_bodystructure(msg: &mail_parser::Message<'_>, part_idx: usize) -> String {
-    let Some(part) = msg.parts.get(part_idx) else {
-        return "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 0 0)".to_string();
+fn extract_part_filename(part: &mail_parser::MessagePart<'_>) -> Option<String> {
+    if let Some(name) = part.attachment_name() {
+        let decoded = decode_rfc2047(name);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    if let Some(disp) = part.content_disposition() {
+        if let Some(attrs) = disp.attributes() {
+            for (k, v) in attrs {
+                if k.eq_ignore_ascii_case("filename") {
+                    return Some(decode_rfc2047(v));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn recover_malformed_body(
+    raw: &[u8],
+    content_type: Option<&str>,
+    charset: Option<&str>,
+    limits: &MimeLimits,
+    out: &mut ParsedMime,
+) {
+    let (_, body) = split_headers_and_body(raw);
+    if let Some(ct) = content_type {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("multipart/") {
+            let params = decode_rfc2231_params(ct);
+            if let Some(boundary) = params.get("boundary").filter(|b| !b.is_empty()) {
+                let mut part_budget = limits.max_parts;
+                recover_multipart_stream(body, boundary, 0, limits, &mut part_budget, out);
+                if out.text_body.is_some() || out.html_body.is_some() || !out.attachments.is_empty()
+                {
+                    return;
+                }
+            }
+        } else if ct_lower.starts_with("text/html") {
+            out.html_body = Some(decode_charset_bytes(body, charset));
+            return;
+        }
+    }
+
+    if !body.is_empty() {
+        out.text_body = Some(decode_charset_bytes(body, charset));
+    }
+}
+
+fn recover_multipart_stream(
+    body: &[u8],
+    boundary: &str,
+    depth: usize,
+    limits: &MimeLimits,
+    part_budget: &mut usize,
+    out: &mut ParsedMime,
+) {
+    if depth >= limits.max_nesting_depth || *part_budget == 0 {
+        return;
+    }
+
+    let marker = format!("--{boundary}");
+    let marker_bytes = marker.as_bytes();
+    let mut positions = Vec::new();
+    let mut search_from = 0usize;
+    while search_from + marker_bytes.len() <= body.len() {
+        if let Some(rel) = find_subslice(&body[search_from..], marker_bytes) {
+            let abs = search_from + rel;
+            positions.push(abs);
+            search_from = abs + marker_bytes.len();
+            if positions.len() > limits.max_parts + 2 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    for (i, &start) in positions.iter().enumerate() {
+        if *part_budget == 0 {
+            break;
+        }
+        let after_marker = start + marker_bytes.len();
+        if body.get(after_marker..after_marker + 2) == Some(b"--") {
+            // Closing boundary reached.
+            break;
+        }
+        let part_start = skip_line_ending(body, after_marker);
+        let part_end = positions.get(i + 1).copied().unwrap_or(body.len());
+        if part_start >= part_end {
+            continue;
+        }
+        let part_slice = trim_trailing_crlf(&body[part_start..part_end]);
+        *part_budget = part_budget.saturating_sub(1);
+
+        let part_headers = parse_headers_with_limits(part_slice, limits);
+        let (_, part_body) = split_headers_and_body(part_slice);
+        let ct = part_headers.content_type.as_deref().unwrap_or("text/plain");
+        let ct_main = ct
+            .split(';')
+            .next()
+            .unwrap_or("text/plain")
+            .trim()
+            .to_ascii_lowercase();
+        let ct_params = decode_rfc2231_params(ct);
+        let part_charset = ct_params.get("charset").map(String::as_str);
+
+        if ct_main.starts_with("multipart/") {
+            if let Some(nested_boundary) = ct_params.get("boundary").filter(|b| !b.is_empty()) {
+                recover_multipart_stream(
+                    part_body,
+                    nested_boundary,
+                    depth + 1,
+                    limits,
+                    part_budget,
+                    out,
+                );
+            }
+            continue;
+        }
+
+        let disp_header = part_headers
+            .all
+            .iter()
+            .find(|(k, _)| k == "content-disposition")
+            .map(|(_, v)| v.as_str());
+        let disp_params = disp_header.map(decode_rfc2231_params).unwrap_or_default();
+        let disp_type = disp_header
+            .and_then(|d| d.split(';').next())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let filename = disp_params
+            .get("filename")
+            .cloned()
+            .or_else(|| ct_params.get("name").cloned());
+
+        if disp_type.as_deref() == Some("attachment") || filename.is_some() {
+            out.attachments.push(AttachmentMeta {
+                part_id: format!("att-{}", out.attachments.len() + 1),
+                filename,
+                content_type: ct_main,
+                size_bytes: part_body.len(),
+                content_id: part_headers
+                    .all
+                    .iter()
+                    .find(|(k, _)| k == "content-id")
+                    .map(|(_, v)| v.clone()),
+                disposition: disp_type,
+            });
+        } else if ct_main == "text/html" && out.html_body.is_none() {
+            out.html_body = Some(decode_charset_bytes(part_body, part_charset));
+        } else if ct_main.starts_with("text/") && out.text_body.is_none() {
+            out.text_body = Some(decode_charset_bytes(part_body, part_charset));
+        }
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn skip_line_ending(bytes: &[u8], mut idx: usize) -> usize {
+    if bytes.get(idx..idx + 2) == Some(b"\r\n") {
+        idx += 2;
+    } else if bytes.get(idx) == Some(&b'\n') || bytes.get(idx) == Some(&b'\r') {
+        idx += 1;
+    }
+    idx
+}
+
+fn trim_trailing_crlf(bytes: &[u8]) -> &[u8] {
+    if let Some(stripped) = bytes.strip_suffix(b"\r\n") {
+        stripped
+    } else if let Some(stripped) = bytes.strip_suffix(b"\n") {
+        stripped
+    } else {
+        bytes
+    }
+}
+
+fn format_part_bodystructure(
+    msg: &mail_parser::Message<'_>,
+    idx: usize,
+    depth: usize,
+    max_depth: usize,
+    remaining_parts: &mut usize,
+) -> String {
+    if depth >= max_depth || *remaining_parts == 0 {
+        return "(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"7BIT\" 0)".to_string();
+    }
+    *remaining_parts = remaining_parts.saturating_sub(1);
+
+    let Some(part) = msg.parts.get(idx) else {
+        return "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 0 0)".to_string();
     };
 
     let (ctype, subtype) = part.content_type().map_or_else(
@@ -260,7 +528,16 @@ fn format_part_bodystructure(msg: &mail_parser::Message<'_>, part_idx: usize) ->
     if let PartType::Multipart(children) = &part.body {
         let mut s = String::from("(");
         for &child_idx in children {
-            s.push_str(&format_part_bodystructure(msg, child_idx));
+            if *remaining_parts == 0 {
+                break;
+            }
+            s.push_str(&format_part_bodystructure(
+                msg,
+                child_idx,
+                depth + 1,
+                max_depth,
+                remaining_parts,
+            ));
         }
         let _ = write!(s, " {})", imap_quote(&subtype));
         return s;
@@ -384,12 +661,14 @@ pub fn extract_header_fields(raw: &[u8], fields: &[String], negate: bool) -> Vec
 
 /// Extracts a numbered IMAP MIME section such as "1", "2", or "1.2".
 pub fn extract_mime_part(raw: &[u8], section: &str) -> Option<Vec<u8>> {
-    let msg = MessageParser::default().parse(raw)?;
+    let limits = MimeLimits::default();
+    let bounded = &raw[..raw.len().min(limits.max_raw_bytes)];
+    let msg = MessageParser::default().parse(bounded)?;
     let path: Vec<usize> = section
         .split('.')
         .map(|s| s.parse::<usize>().ok())
         .collect::<Option<Vec<_>>>()?;
-    if path.is_empty() {
+    if path.is_empty() || path.len() > limits.max_nesting_depth {
         return None;
     }
 

@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy & Test
+    name: Format, Clippy, Test & Gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +23,44 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run tests
+      - name: Run workspace tests
         run: cargo test --workspace
+      - name: Run capability gate
+        run: python3 tools/check.py --all
+
+  postgres-integration:
+    name: Live PostgreSQL 17 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: dovecrate
+          POSTGRES_PASSWORD: dovecrate
+          POSTGRES_DB: dovecrate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live PostgreSQL integration tests
+        env:
+          DATABASE_URL: postgres://dovecrate:dovecrate@127.0.0.1:5432/dovecrate_test
+        run: cargo test -p dovecrate-store --test postgres_live -- --ignored --nocapture
+
+  docker:
+    name: Docker Production Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production Docker image
+        run: docker build -t dovecrate:ci .
 
   security:
     name: Cargo Audit & Deny

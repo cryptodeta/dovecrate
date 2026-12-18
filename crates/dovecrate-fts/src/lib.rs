@@ -265,6 +265,12 @@ impl FtsIndex {
         Ok(())
     }
 
+    /// Returns the total number of searchable documents currently in the Tantivy index.
+    #[must_use]
+    pub fn num_docs(&self) -> u64 {
+        self.reader.searcher().num_docs()
+    }
+
     /// Removes all indexed documents for a mailbox.
     pub fn delete_mailbox(&self, mailbox_id: MailboxId) -> FtsResult<()> {
         let mut writer = self.writer.lock().map_err(|_| FtsError::LockPoisoned)?;
@@ -469,11 +475,13 @@ fn extract_searchable_attachments(raw: &[u8]) -> String {
                 ctype.as_str(),
                 "application/json" | "application/xml" | "application/csv" | "message/rfc822"
             )
-            || filename.ends_with(".txt")
-            || filename.ends_with(".csv")
-            || filename.ends_with(".md")
-            || filename.ends_with(".json")
-            || filename.ends_with(".xml");
+            || Path::new(filename).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("txt")
+                    || ext.eq_ignore_ascii_case("csv")
+                    || ext.eq_ignore_ascii_case("md")
+                    || ext.eq_ignore_ascii_case("json")
+                    || ext.eq_ignore_ascii_case("xml")
+            });
         if is_text_like {
             let bytes = att.contents();
             // Cap indexed attachment text at 256 KiB per attachment for bounded memory.

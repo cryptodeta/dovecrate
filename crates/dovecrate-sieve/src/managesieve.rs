@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use dovecrate_store::MailStore;
+use dovecrate_store::{MailStore, MetricProtocol, MetricsRegistry};
 use rustls::ServerConfig;
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
@@ -29,6 +29,7 @@ pub struct ManageSieveConfig {
     pub io_timeout: Duration,
     pub max_script_bytes: usize,
     pub max_line_bytes: usize,
+    pub metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl Default for ManageSieveConfig {
@@ -40,6 +41,7 @@ impl Default for ManageSieveConfig {
             io_timeout: Duration::from_secs(300),
             max_script_bytes: 256 * 1024,
             max_line_bytes: 16 * 1024,
+            metrics: None,
         }
     }
 }
@@ -84,6 +86,10 @@ impl<S: MailStore + 'static> ManageSieveServer<S> {
                     let config = self.config.clone();
                     let span = info_span!("managesieve_session", %peer);
                     tasks.spawn(async move {
+                        let _session_guard = config
+                            .metrics
+                            .as_ref()
+                            .map(|m| m.track_session(MetricProtocol::ManageSieve));
                         if let Err(err) = handle_session(stream, store, config).await {
                             warn!(error = %err, "ManageSieve session ended with error");
                         }
@@ -290,7 +296,11 @@ async fn handle_session<S: MailStore>(
                         if fields.len() == 3 {
                             let user = String::from_utf8_lossy(fields[1]).into_owned();
                             let pass = String::from_utf8_lossy(fields[2]).into_owned();
-                            if store.authenticate(&user, &pass).await.unwrap_or(false) {
+                            let auth_ok = store.authenticate(&user, &pass).await.unwrap_or(false);
+                            if let Some(m) = &config.metrics {
+                                m.record_auth(MetricProtocol::ManageSieve, auth_ok);
+                            }
+                            if auth_ok {
                                 authed_account = Some(user);
                                 write_line(
                                     reader.get_mut(),

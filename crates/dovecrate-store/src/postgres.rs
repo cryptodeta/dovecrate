@@ -50,7 +50,11 @@ impl<B: BlobStore> PgMailStore<B> {
         sqlx::raw_sql(include_str!("../migrations/0001_initial.sql"))
             .execute(&self.pool)
             .await
-            .map_err(|e| StoreError::Database(format!("migration failed: {e}")))?;
+            .map_err(|e| StoreError::Database(format!("migration 0001 failed: {e}")))?;
+        sqlx::raw_sql(include_str!("../migrations/0002_acls_and_vanished.sql"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Database(format!("migration 0002 failed: {e}")))?;
         Ok(())
     }
 

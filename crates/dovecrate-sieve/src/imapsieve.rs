@@ -1,4 +1,4 @@
-//! RFC 6785 IMAPSieve engine and Mailcow-compatible spam/ham learning triggers.
+//! RFC 6785 `IMAPSieve` engine and Mailcow-compatible spam/ham learning triggers.
 //!
 //! Reference: Pigeonhole src/plugins/imapsieve/ and RFC 6785.
 //! Fires Sieve scripts and/or spam-learning hooks on IMAP APPEND, COPY, MOVE, and FLAG changes.
@@ -46,7 +46,7 @@ pub struct ImapSieveEvent {
     pub raw_message: Vec<u8>,
 }
 
-/// Spam/ham training signal emitted by IMAPSieve rules (e.g. moving mail into/out of Junk).
+/// Spam/ham training signal emitted by `IMAPSieve` rules (e.g. moving mail into/out of Junk).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpamLearnSignal {
     LearnSpam {
@@ -62,13 +62,13 @@ pub enum SpamLearnSignal {
     },
 }
 
-/// Async callback invoked when IMAPSieve triggers spam or ham training (e.g. forwarding to mxshield).
+/// Async callback invoked when `IMAPSieve` triggers spam or ham training (e.g. forwarding to mxshield).
 #[async_trait]
 pub trait SpamLearnHook: Send + Sync + std::fmt::Debug {
     async fn on_signal(&self, signal: SpamLearnSignal);
 }
 
-/// Custom IMAPSieve rule binding a mailbox + cause to a compiled Sieve script.
+/// Custom `IMAPSieve` rule binding a mailbox + cause to a compiled Sieve script.
 #[derive(Debug, Clone)]
 pub struct ImapSieveRule {
     pub mailbox: String,
@@ -76,14 +76,14 @@ pub struct ImapSieveRule {
     pub script: Script,
 }
 
-/// Result of processing an ImapSieveEvent.
+/// Result of processing an `ImapSieveEvent`.
 #[derive(Debug, Clone, Default)]
 pub struct ImapSieveOutcome {
     pub actions: Vec<SieveAction>,
     pub signals: Vec<SpamLearnSignal>,
 }
 
-/// RFC 6785 IMAPSieve execution engine.
+/// RFC 6785 `IMAPSieve` execution engine.
 #[derive(Debug, Default)]
 pub struct ImapSieveEngine {
     junk_mailbox: String,
@@ -110,14 +110,14 @@ impl ImapSieveEngine {
         self
     }
 
-    /// Registers a SpamLearnHook invoked on Junk/Ham transitions.
+    /// Registers a `SpamLearnHook` invoked on Junk/Ham transitions.
     #[must_use]
     pub fn with_spam_learn_hook(mut self, hook: Arc<dyn SpamLearnHook>) -> Self {
         self.learn_hook = Some(hook);
         self
     }
 
-    /// Compiles and registers a custom RFC 6785 IMAPSieve script rule.
+    /// Compiles and registers a custom RFC 6785 `IMAPSieve` script rule.
     pub fn add_rule(
         &mut self,
         mailbox: impl Into<String>,
@@ -133,7 +133,7 @@ impl ImapSieveEngine {
         Ok(())
     }
 
-    /// Evaluates built-in spam/ham learning triggers and all matching IMAPSieve rules for event.
+    /// Evaluates built-in spam/ham learning triggers and all matching `IMAPSieve` rules for event.
     pub async fn handle_event(&self, event: &ImapSieveEvent) -> ImapSieveOutcome {
         let mut outcome = ImapSieveOutcome::default();
 
