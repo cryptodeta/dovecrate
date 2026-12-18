@@ -1,12 +1,22 @@
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dovecrate_store::MailStore;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use rustls::ServerConfig;
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+};
 use tokio::net::{TcpListener, TcpStream};
-use tracing::{debug, info, warn};
+use tokio::time::timeout;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, info_span, warn, Instrument};
 
 use crate::parser::parse_script;
 
@@ -15,18 +25,26 @@ use crate::parser::parse_script;
 pub struct ManageSieveConfig {
     pub bind_addr: SocketAddr,
     pub implementation: String,
+    pub tls_config: Option<Arc<ServerConfig>>,
+    pub io_timeout: Duration,
+    pub max_script_bytes: usize,
+    pub max_line_bytes: usize,
 }
 
 impl Default for ManageSieveConfig {
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 4190)),
-            implementation: "dovecrate-sieve 0.1".into(),
+            implementation: "dovecrate-sieve 0.2".into(),
+            tls_config: None,
+            io_timeout: Duration::from_secs(300),
+            max_script_bytes: 256 * 1024,
+            max_line_bytes: 16 * 1024,
         }
     }
 }
 
-/// Async RFC 5804 `ManageSieve` server for remote Sieve script management.
+/// Async RFC 5804 `ManageSieve` TCP server with STARTTLS support.
 #[derive(Debug)]
 pub struct ManageSieveServer<S: MailStore> {
     store: Arc<S>,
@@ -34,219 +52,563 @@ pub struct ManageSieveServer<S: MailStore> {
 }
 
 impl<S: MailStore + 'static> ManageSieveServer<S> {
+    /// Creates a new `ManageSieve` server.
     pub fn new(store: Arc<S>, config: ManageSieveConfig) -> Self {
         Self { store, config }
     }
 
-    /// Runs the `ManageSieve` listener until the accept loop terminates.
+    /// Runs the `ManageSieve` accept loop indefinitely.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
+        self.serve_with_shutdown(listener, CancellationToken::new())
+            .await
+    }
+
+    /// Runs the `ManageSieve` accept loop until shutdown is cancelled, draining active connections.
+    pub async fn serve_with_shutdown(
+        self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> std::io::Result<()> {
         info!(addr = %listener.local_addr()?, "ManageSieve server listening");
+        let mut tasks = tokio::task::JoinSet::new();
+
         loop {
-            let (stream, peer) = listener.accept().await?;
-            let store = Arc::clone(&self.store);
-            let impl_name = self.config.implementation.clone();
-            tokio::spawn(async move {
-                if let Err(err) = handle_managesieve_session(stream, store, &impl_name).await {
-                    warn!(%peer, error = %err, "ManageSieve session error");
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    info!("ManageSieve server shutting down");
+                    break;
                 }
-            });
+                accept_res = listener.accept() => {
+                    let (stream, peer) = accept_res?;
+                    let store = Arc::clone(&self.store);
+                    let config = self.config.clone();
+                    let span = info_span!("managesieve_session", %peer);
+                    tasks.spawn(async move {
+                        if let Err(err) = handle_session(stream, store, config).await {
+                            warn!(error = %err, "ManageSieve session ended with error");
+                        }
+                    }.instrument(span));
+                }
+            }
+        }
+
+        let _ = timeout(Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        Ok(())
+    }
+}
+
+enum SieveStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for SieveStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
 
-/// Handles a single `ManageSieve` TCP session.
-pub async fn handle_managesieve_session<S: MailStore>(
+impl AsyncWrite for SieveStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn write_line<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+    io_timeout: Duration,
+) -> std::io::Result<()> {
+    timeout(io_timeout, async {
+        w.write_all(data).await?;
+        w.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))?
+}
+
+async fn send_capabilities<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    config: &ManageSieveConfig,
+    is_tls: bool,
+) -> std::io::Result<()> {
+    let mut caps = format!(
+        "\"IMPLEMENTATION\" \"{}\"\r\n\"SIEVE\" \"fileinto reject vacation imap4flags\"\r\n\"SASL\" \"PLAIN\"\r\n\"VERSION\" \"1.0\"\r\n",
+        config.implementation
+    );
+    if !is_tls && config.tls_config.is_some() {
+        caps.push_str("\"STARTTLS\"\r\n");
+    }
+    caps.push_str("OK \"dovecrate ManageSieve ready\"\r\n");
+    write_line(w, caps.as_bytes(), config.io_timeout).await
+}
+
+async fn handle_session<S: MailStore>(
     stream: TcpStream,
     store: Arc<S>,
-    implementation: &str,
+    config: ManageSieveConfig,
 ) -> std::io::Result<()> {
-    let (read_half, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    send_capabilities(&mut writer, implementation).await?;
+    let mut reader = BufReader::new(SieveStream::Plain(stream));
+    let mut is_tls = false;
+    send_capabilities(reader.get_mut(), &config, is_tls).await?;
 
     let mut authed_account: Option<String> = None;
     let mut line = String::new();
 
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let read_res = timeout(config.io_timeout, reader.read_line(&mut line)).await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                let _ = write_line(
+                    reader.get_mut(),
+                    b"BYE \"Session timed out\"\r\n",
+                    config.io_timeout,
+                )
+                .await;
+                return Ok(());
+            }
+        };
         if n == 0 {
-            break;
+            return Ok(());
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim();
+        if line.len() > config.max_line_bytes {
+            write_line(
+                reader.get_mut(),
+                b"NO \"Command line too long\"\r\n",
+                config.io_timeout,
+            )
+            .await?;
+            continue;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             continue;
         }
-        debug!(cmd = trimmed, "ManageSieve command");
 
-        let (cmd, rest) = split_first_word(trimmed);
-        match cmd.to_ascii_uppercase().as_str() {
+        let (cmd, rest) = match trimmed.split_once(' ') {
+            Some((c, r)) => (c.to_ascii_uppercase(), r.trim()),
+            None => (trimmed.to_ascii_uppercase(), ""),
+        };
+        debug!(%cmd, "ManageSieve command");
+
+        match cmd.as_str() {
             "CAPABILITY" => {
-                send_capabilities(&mut writer, implementation).await?;
+                send_capabilities(reader.get_mut(), &config, is_tls).await?;
+            }
+            "STARTTLS" => {
+                if is_tls {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"TLS already active\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                }
+                let Some(tls_cfg) = config.tls_config.clone() else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"STARTTLS not configured\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                write_line(
+                    reader.get_mut(),
+                    b"OK \"Begin TLS negotiation\"\r\n",
+                    config.io_timeout,
+                )
+                .await?;
+                let inner = reader.into_inner();
+                let SieveStream::Plain(tcp) = inner else {
+                    return Ok(());
+                };
+                let acceptor = TlsAcceptor::from(tls_cfg);
+                let tls_stream = timeout(config.io_timeout, acceptor.accept(tcp))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake timeout")
+                    })??;
+                reader = BufReader::new(SieveStream::Tls(Box::new(tls_stream)));
+                is_tls = true;
+                authed_account = None;
+                send_capabilities(reader.get_mut(), &config, is_tls).await?;
             }
             "NOOP" => {
-                writer.write_all(b"OK \"NOOP completed\"\r\n").await?;
+                write_line(
+                    reader.get_mut(),
+                    b"OK \"NOOP completed\"\r\n",
+                    config.io_timeout,
+                )
+                .await?;
             }
             "LOGOUT" => {
-                writer.write_all(b"OK \"Logout completed\"\r\n").await?;
-                break;
+                write_line(reader.get_mut(), b"OK \"Goodbye\"\r\n", config.io_timeout).await?;
+                return Ok(());
             }
             "AUTHENTICATE" => {
                 let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() < 2 || !parts[0].trim_matches('"').eq_ignore_ascii_case("PLAIN") {
-                    writer
-                        .write_all(b"NO \"Only AUTHENTICATE PLAIN <base64> is supported\"\r\n")
-                        .await?;
-                    continue;
+                if parts.len() >= 2 && unquote(parts[0]).eq_ignore_ascii_case("PLAIN") {
+                    let b64 = unquote(parts[1]);
+                    if let Ok(decoded) = BASE64.decode(b64) {
+                        let fields: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
+                        if fields.len() == 3 {
+                            let user = String::from_utf8_lossy(fields[1]).into_owned();
+                            let pass = String::from_utf8_lossy(fields[2]).into_owned();
+                            if store.authenticate(&user, &pass).await.unwrap_or(false) {
+                                authed_account = Some(user);
+                                write_line(
+                                    reader.get_mut(),
+                                    b"OK \"Authenticated\"\r\n",
+                                    config.io_timeout,
+                                )
+                                .await?;
+                                continue;
+                            }
+                        }
+                    }
                 }
-                let b64 = parts[1].trim_matches('"');
-                let Ok(decoded) = BASE64.decode(b64) else {
-                    writer.write_all(b"NO \"Invalid base64\"\r\n").await?;
+                write_line(
+                    reader.get_mut(),
+                    b"NO \"Authentication failed\"\r\n",
+                    config.io_timeout,
+                )
+                .await?;
+            }
+            "HAVESPACE" => {
+                let Some(_) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                let fields: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
-                if fields.len() < 3 {
-                    writer
-                        .write_all(b"NO \"Malformed PLAIN payload\"\r\n")
-                        .await?;
-                    continue;
-                }
-                let user = String::from_utf8_lossy(fields[1]).to_string();
-                let pass = String::from_utf8_lossy(fields[2]).to_string();
-                if store.authenticate(&user, &pass).await.unwrap_or(false) {
-                    authed_account = Some(user);
-                    writer.write_all(b"OK \"Authenticated\"\r\n").await?;
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let size = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if size <= config.max_script_bytes {
+                    write_line(reader.get_mut(), b"OK\r\n", config.io_timeout).await?;
                 } else {
-                    writer
-                        .write_all(b"NO \"Authentication failed\"\r\n")
-                        .await?;
+                    write_line(
+                        reader.get_mut(),
+                        b"NO (QUOTA/MAXSIZE) \"Script exceeds max size\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                 }
             }
             "LISTSCRIPTS" => {
-                let Some(ref acc) = authed_account else {
-                    writer.write_all(b"NO \"Authenticate first\"\r\n").await?;
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                match store.list_sieve_scripts(acc).await {
+                match store.list_sieve_scripts(account).await {
                     Ok(scripts) => {
-                        for item in scripts {
-                            let active_tag = if item.active { " ACTIVE" } else { "" };
-                            let entry = format!("\"{}\"{}\r\n", item.name, active_tag);
-                            writer.write_all(entry.as_bytes()).await?;
+                        let mut out = String::new();
+                        for s in scripts {
+                            if s.active {
+                                out.push_str(&format!("\"{}\" ACTIVE\r\n", s.name));
+                            } else {
+                                out.push_str(&format!("\"{}\"\r\n", s.name));
+                            }
                         }
-                        writer.write_all(b"OK\r\n").await?;
+                        out.push_str("OK\r\n");
+                        write_line(reader.get_mut(), out.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "GETSCRIPT" => {
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                let name = unquote(rest);
+                match store.list_sieve_scripts(account).await {
+                    Ok(scripts) => {
+                        if let Some(script) = scripts.into_iter().find(|s| s.name == name) {
+                            let resp = format!(
+                                "{{{}}}\r\n{}\r\nOK\r\n",
+                                script.source.len(),
+                                script.source
+                            );
+                            write_line(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                .await?;
+                        } else {
+                            write_line(
+                                reader.get_mut(),
+                                b"NO (NONEXISTENT) \"Script not found\"\r\n",
+                                config.io_timeout,
+                            )
+                            .await?;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "CHECKSCRIPT" => {
+                let Some(_) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                let Some(script_src) = read_sieve_literal(
+                    &mut reader,
+                    rest,
+                    config.max_script_bytes,
+                    config.io_timeout,
+                )
+                .await?
+                else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Invalid CHECKSCRIPT literal\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                match parse_script(&script_src) {
+                    Ok(_) => {
+                        write_line(
+                            reader.get_mut(),
+                            b"OK \"Script valid\"\r\n",
+                            config.io_timeout,
+                        )
+                        .await?;
                     }
                     Err(err) => {
-                        writer
-                            .write_all(format!("NO \"{err}\"\r\n").as_bytes())
-                            .await?;
+                        let msg = format!("NO \"Sieve syntax error: {err}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
                     }
                 }
             }
             "PUTSCRIPT" => {
-                let Some(ref acc) = authed_account else {
-                    writer.write_all(b"NO \"Authenticate first\"\r\n").await?;
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                let (name_raw, size_raw) = split_first_word(rest);
-                let name = name_raw.trim_matches('"');
-                let Some(size) = parse_literal_size(size_raw) else {
-                    writer
-                        .write_all(b"NO \"Expected literal {size+}\"\r\n")
-                        .await?;
+                let Some((raw_name, raw_lit)) = rest.split_once(' ') else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Invalid PUTSCRIPT syntax\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                let mut buf = vec![0u8; size];
-                reader.read_exact(&mut buf).await?;
-                // Consume trailing CRLF after literal
-                let mut trailing = String::new();
-                let _ = reader.read_line(&mut trailing).await?;
-                let source = String::from_utf8_lossy(&buf).to_string();
-                if let Err(err) = parse_script(&source) {
-                    writer
-                        .write_all(format!("NO \"Sieve syntax error: {err}\"\r\n").as_bytes())
-                        .await?;
+                let name = unquote(raw_name.trim());
+                let Some(script_src) = read_sieve_literal(
+                    &mut reader,
+                    raw_lit.trim(),
+                    config.max_script_bytes,
+                    config.io_timeout,
+                )
+                .await?
+                else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Invalid or oversized PUTSCRIPT literal\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+
+                if let Err(err) = parse_script(&script_src) {
+                    let msg = format!("NO \"Sieve syntax error: {err}\"\r\n");
+                    write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
                     continue;
                 }
-                match store.put_sieve_script(acc, name, &source).await {
-                    Ok(()) => writer.write_all(b"OK \"Script stored\"\r\n").await?,
-                    Err(err) => {
-                        writer
-                            .write_all(format!("NO \"{err}\"\r\n").as_bytes())
-                            .await?;
+
+                match store.put_sieve_script(account, &name, &script_src).await {
+                    Ok(()) => {
+                        write_line(
+                            reader.get_mut(),
+                            b"OK \"PUTSCRIPT completed\"\r\n",
+                            config.io_timeout,
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
                     }
                 }
             }
             "SETACTIVE" => {
-                let Some(ref acc) = authed_account else {
-                    writer.write_all(b"NO \"Authenticate first\"\r\n").await?;
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                let name = rest.trim().trim_matches('"');
-                let target = if name.is_empty() { None } else { Some(name) };
-                match store.set_active_sieve_script(acc, target).await {
+                let name = unquote(rest);
+                let target = if name.is_empty() {
+                    None
+                } else {
+                    Some(name.as_str())
+                };
+                match store.set_active_sieve_script(account, target).await {
                     Ok(()) => {
-                        writer
-                            .write_all(b"OK \"Active script updated\"\r\n")
-                            .await?;
+                        write_line(
+                            reader.get_mut(),
+                            b"OK \"SETACTIVE completed\"\r\n",
+                            config.io_timeout,
+                        )
+                        .await?;
                     }
-                    Err(err) => {
-                        writer
-                            .write_all(format!("NO \"{err}\"\r\n").as_bytes())
-                            .await?;
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
                     }
                 }
             }
             "DELETESCRIPT" => {
-                let Some(ref acc) = authed_account else {
-                    writer.write_all(b"NO \"Authenticate first\"\r\n").await?;
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
                     continue;
                 };
-                let name = rest.trim().trim_matches('"');
-                match store.delete_sieve_script(acc, name).await {
+                let name = unquote(rest);
+                match store.delete_sieve_script(account, &name).await {
                     Ok(()) => {
-                        writer.write_all(b"OK \"Script deleted\"\r\n").await?;
+                        write_line(
+                            reader.get_mut(),
+                            b"OK \"DELETESCRIPT completed\"\r\n",
+                            config.io_timeout,
+                        )
+                        .await?;
                     }
-                    Err(err) => {
-                        writer
-                            .write_all(format!("NO \"{err}\"\r\n").as_bytes())
-                            .await?;
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
                     }
                 }
             }
-            "HAVESPACE" => {
-                writer.write_all(b"OK\r\n").await?;
-            }
             _ => {
-                writer.write_all(b"NO \"Unknown command\"\r\n").await?;
+                write_line(
+                    reader.get_mut(),
+                    b"NO \"Unknown command\"\r\n",
+                    config.io_timeout,
+                )
+                .await?;
             }
         }
     }
-
-    Ok(())
 }
 
-async fn send_capabilities<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    implementation: &str,
-) -> std::io::Result<()> {
-    let banner = format!(
-        "\"IMPLEMENTATION\" \"{implementation}\"\r\n\"SIEVE\" \"fileinto reject vacation\"\r\n\"SASL\" \"PLAIN\"\r\n\"VERSION\" \"1.0\"\r\nOK\r\n"
-    );
-    writer.write_all(banner.as_bytes()).await
-}
-
-fn split_first_word(s: &str) -> (&str, &str) {
-    match s.find(char::is_whitespace) {
-        Some(idx) => (&s[..idx], s[idx..].trim_start()),
-        None => (s, ""),
+async fn read_sieve_literal<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    token: &str,
+    max_bytes: usize,
+    io_timeout: Duration,
+) -> std::io::Result<Option<String>> {
+    if let Some(len) = parse_literal_len(token) {
+        if len > max_bytes {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; len];
+        timeout(io_timeout, reader.read_exact(&mut buf))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "literal timeout"))??;
+        let mut crlf = String::new();
+        let _ = timeout(io_timeout, reader.read_line(&mut crlf)).await;
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    } else if token.starts_with('"') && token.ends_with('"') && token.len() >= 2 {
+        Ok(Some(unquote(token)))
+    } else {
+        Ok(None)
     }
 }
 
-fn parse_literal_size(s: &str) -> Option<usize> {
-    let trimmed = s.trim();
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    let digits = inner.strip_suffix('+').unwrap_or(inner);
-    digits.parse().ok()
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_literal_len(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if s.starts_with('{') && s.ends_with('}') {
+        let inner = &s[1..s.len() - 1];
+        let digits = inner.trim_end_matches('+');
+        digits.parse::<usize>().ok()
+    } else {
+        None
+    }
 }

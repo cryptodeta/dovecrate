@@ -18,16 +18,30 @@ pub enum Command {
     FileInto(String),
     Redirect(String),
     Reject(String),
+    /// RFC 5232 imap4flags: add flags to the delivered message.
+    AddFlag(Vec<String>),
+    /// RFC 5232 imap4flags: replace flags on the delivered message.
+    SetFlag(Vec<String>),
     Vacation(VacationParams),
 }
 
-/// Parameters for RFC 5230 `vacation` action.
+/// Parameters for RFC 5230 vacation action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VacationParams {
     pub days: Option<u32>,
     pub subject: Option<String>,
     pub from: Option<String>,
+    pub handle: Option<String>,
     pub reason: String,
+}
+
+/// Address part selector for RFC 5228 address test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddressPart {
+    #[default]
+    All,
+    LocalPart,
+    Domain,
 }
 
 /// Sieve boolean test expression.
@@ -40,6 +54,12 @@ pub enum Test {
     AnyOf(Vec<Test>),
     Exists(Vec<String>),
     Header {
+        match_type: MatchType,
+        headers: Vec<String>,
+        keys: Vec<String>,
+    },
+    Address {
+        part: AddressPart,
         match_type: MatchType,
         headers: Vec<String>,
         keys: Vec<String>,

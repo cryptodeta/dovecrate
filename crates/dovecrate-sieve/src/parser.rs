@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::ast::{Command, MatchType, Script, SizeComparator, Test, VacationParams};
+use crate::ast::{AddressPart, Command, MatchType, Script, SizeComparator, Test, VacationParams};
 
 /// Errors returned while lexing or parsing a Sieve script.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -343,10 +343,21 @@ impl Parser {
                 self.expect(&Token::Semi)?;
                 Ok(Command::Reject(reason))
             }
+            "addflag" => {
+                let flags = self.parse_string_list()?;
+                self.expect(&Token::Semi)?;
+                Ok(Command::AddFlag(flags))
+            }
+            "setflag" => {
+                let flags = self.parse_string_list()?;
+                self.expect(&Token::Semi)?;
+                Ok(Command::SetFlag(flags))
+            }
             "vacation" => {
                 let mut days = None;
                 let mut subject = None;
                 let mut from = None;
+                let mut handle = None;
                 while let Some(Token::Tag(tag)) = self.peek().cloned() {
                     self.next()?;
                     match tag.as_str() {
@@ -361,6 +372,7 @@ impl Parser {
                         },
                         "subject" => subject = Some(self.expect_string()?),
                         "from" => from = Some(self.expect_string()?),
+                        "handle" => handle = Some(self.expect_string()?),
                         _ => {
                             let _ = self.next()?;
                         }
@@ -372,6 +384,7 @@ impl Parser {
                     days,
                     subject,
                     from,
+                    handle,
                     reason,
                 }))
             }
@@ -440,6 +453,33 @@ impl Parser {
                 let headers = self.parse_string_list()?;
                 let keys = self.parse_string_list()?;
                 Ok(Test::Header {
+                    match_type,
+                    headers,
+                    keys,
+                })
+            }
+            "address" => {
+                let mut part = AddressPart::All;
+                let mut match_type = MatchType::Is;
+                while let Some(Token::Tag(tag)) = self.peek().cloned() {
+                    self.next()?;
+                    match tag.as_str() {
+                        "all" => part = AddressPart::All,
+                        "localpart" => part = AddressPart::LocalPart,
+                        "domain" => part = AddressPart::Domain,
+                        "is" => match_type = MatchType::Is,
+                        "contains" => match_type = MatchType::Contains,
+                        "matches" => match_type = MatchType::Matches,
+                        "comparator" => {
+                            let _ = self.expect_string()?;
+                        }
+                        _ => {}
+                    }
+                }
+                let headers = self.parse_string_list()?;
+                let keys = self.parse_string_list()?;
+                Ok(Test::Address {
+                    part,
                     match_type,
                     headers,
                     keys,

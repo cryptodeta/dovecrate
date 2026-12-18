@@ -1,15 +1,24 @@
+#![forbid(unsafe_code)]
+//! Standalone daemon and administration CLI for dovecrate.
+
 mod config;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use dovecrate_fts::FtsIndex;
 use dovecrate_imap::{ImapConfig, ImapServer};
 use dovecrate_lmtp::{LmtpConfig, LmtpServer};
+use dovecrate_pop3::{Pop3Config, Pop3Server};
 use dovecrate_sieve::{parse_script, ManageSieveConfig, ManageSieveServer};
-use dovecrate_store::{FsBlobStore, InMemoryMailStore, MailStore};
+use dovecrate_store::{
+    load_tls_server_config, FsBlobStore, InMemoryMailStore, MailStore, PgMailStore,
+};
+use rustls::ServerConfig;
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -19,11 +28,11 @@ use crate::config::Config;
 #[command(
     name = "dovecrate",
     version,
-    about = "Modern Rust mail store, IMAP4rev2, LMTP, Sieve, JMAP, and Tantivy FTS daemon"
+    about = "Modern Rust mail store, IMAP4rev2/IMAPS, POP3/POP3S, LMTP, Sieve, JMAP, and Tantivy FTS daemon"
 )]
 struct Cli {
     /// Path to dovecrate.toml configuration file.
-    #[arg(short, long, global = true, env = "DOVECRATE_CONFIG")]
+    #[arg(short, long, env = "DOVECRATE_CONFIG")]
     config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -32,51 +41,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the IMAP, LMTP, `ManageSieve`, and JMAP servers.
+    /// Runs IMAP/IMAPS, POP3/POP3S, LMTP, `ManageSieve`, and JMAP servers with graceful shutdown.
     Serve,
-
-    /// Rebuild the Tantivy full-text search index from stored messages.
-    Reindex,
-
-    /// Mailbox administration commands.
-    Mailbox {
-        #[command(subcommand)]
-        action: MailboxAction,
-    },
-
-    /// Validate a Sieve filter script file for syntax errors.
-    SieveCheck {
+    /// Validates a Sieve script file against the RFC 5228 parser.
+    CheckSieve {
         /// Path to the .sieve script file.
-        file: PathBuf,
+        script: PathBuf,
     },
-}
-
-#[derive(Debug, Subcommand)]
-enum MailboxAction {
-    /// List mailboxes for an account.
-    List {
-        /// Account email address.
-        #[arg(short, long)]
-        account: String,
-    },
-}
-
-async fn init_store(
-    cfg: &Config,
-) -> Result<(Arc<InMemoryMailStore<FsBlobStore>>, Arc<FtsIndex>), Box<dyn std::error::Error>> {
-    let blobs = FsBlobStore::open(&cfg.storage.blob_dir).await?;
-    let store = Arc::new(InMemoryMailStore::with_blob_store(blobs));
-    for acc in &cfg.accounts {
-        store
-            .ensure_account(&acc.email, &acc.password, acc.quota_bytes)
-            .await?;
-    }
-    let fts = Arc::new(FtsIndex::open_in_dir(&cfg.storage.fts_dir)?);
-    Ok((store, fts))
+    /// Validates the dovecrate.toml configuration file and exits.
+    CheckConfig,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -84,141 +61,260 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let cfg = Config::load(cli.config.as_deref())?;
 
     match cli.command {
-        Commands::SieveCheck { file } => {
-            let source = std::fs::read_to_string(&file)?;
-            let script = parse_script(&source)?;
+        Commands::CheckConfig => {
+            println!("Configuration is valid.");
+            Ok(())
+        }
+        Commands::CheckSieve { script } => {
+            let source = std::fs::read_to_string(&script)
+                .with_context(|| format!("failed to read {}", script.display()))?;
+            let parsed =
+                parse_script(&source).map_err(|e| anyhow::anyhow!("sieve syntax error: {e}"))?;
             println!(
-                "OK: {} parsed cleanly ({} top-level command(s))",
-                file.display(),
-                script.commands.len()
+                "Sieve script {} is valid ({} top-level commands).",
+                script.display(),
+                parsed.commands.len()
             );
             Ok(())
         }
-        Commands::Serve => {
-            let cfg = Config::load(cli.config.as_deref())?;
-            let (store, fts) = init_store(&cfg).await?;
+        Commands::Serve => run_daemon(cfg).await,
+    }
+}
 
-            if cfg.storage.postgres_url.is_some() {
-                info!("PostgreSQL URL configured; SQL schema available in dovecrate_store::POSTGRES_INITIAL_MIGRATION");
-            }
-
-            let mut handles = Vec::new();
-
-            if cfg.imap.enabled {
-                let listener = TcpListener::bind(cfg.imap.bind_addr).await?;
-                let server = ImapServer::new(
-                    Arc::clone(&store),
-                    Some(Arc::clone(&fts)),
-                    ImapConfig {
-                        bind_addr: cfg.imap.bind_addr,
-                        greeting: cfg.imap.greeting.clone(),
-                    },
-                );
-                handles.push(tokio::spawn(async move {
-                    if let Err(err) = server.serve(listener).await {
-                        warn!(error = %err, "IMAP server exited");
-                    }
-                }));
-            }
-
-            if cfg.lmtp.enabled {
-                let listener = TcpListener::bind(cfg.lmtp.bind_addr).await?;
-                let server = LmtpServer::new(
-                    Arc::clone(&store),
-                    Some(Arc::clone(&fts)),
-                    LmtpConfig {
-                        bind_addr: cfg.lmtp.bind_addr,
-                        hostname: cfg.lmtp.hostname.clone(),
-                        max_message_size: cfg.lmtp.max_message_size,
-                    },
-                );
-                handles.push(tokio::spawn(async move {
-                    if let Err(err) = server.serve(listener).await {
-                        warn!(error = %err, "LMTP server exited");
-                    }
-                }));
-            }
-
-            if cfg.managesieve.enabled {
-                let listener = TcpListener::bind(cfg.managesieve.bind_addr).await?;
-                let server = ManageSieveServer::new(
-                    Arc::clone(&store),
-                    ManageSieveConfig {
-                        bind_addr: cfg.managesieve.bind_addr,
-                        ..ManageSieveConfig::default()
-                    },
-                );
-                handles.push(tokio::spawn(async move {
-                    if let Err(err) = server.serve(listener).await {
-                        warn!(error = %err, "ManageSieve server exited");
-                    }
-                }));
-            }
-
-            if cfg.jmap.enabled {
-                let listener = TcpListener::bind(cfg.jmap.bind_addr).await?;
-                let app = dovecrate_jmap::router(
-                    Arc::clone(&store),
-                    Some(Arc::clone(&fts)),
-                    cfg.jmap.base_url.clone(),
-                );
-                info!(addr = %listener.local_addr()?, "JMAP HTTP server listening");
-                handles.push(tokio::spawn(async move {
-                    if let Err(err) = axum::serve(listener, app).await {
-                        warn!(error = %err, "JMAP server exited");
-                    }
-                }));
-            }
-
-            info!("dovecrate daemon started; press Ctrl+C to shut down");
-            tokio::signal::ctrl_c().await?;
-            info!("Shutdown signal received");
-            for h in handles {
-                h.abort();
-            }
-            Ok(())
+async fn run_daemon(cfg: Config) -> Result<()> {
+    let tls_config: Option<Arc<ServerConfig>> = match (&cfg.tls.cert_path, &cfg.tls.key_path) {
+        (Some(cert), Some(key)) => {
+            Some(load_tls_server_config(cert, key).context("failed to load TLS certificate/key")?)
         }
-        Commands::Reindex => {
-            let cfg = Config::load(cli.config.as_deref())?;
-            let (store, fts) = init_store(&cfg).await?;
-            let accounts = store.list_accounts().await?;
-            let mut indexed = 0usize;
+        _ => None,
+    };
 
-            for account in accounts {
-                for mb in store.list_mailboxes(&account).await? {
-                    for meta in store.list_messages(&account, mb.id).await? {
-                        let body = store.get_message_body(&account, mb.id, meta.uid).await?;
-                        fts.index_raw_message(&account, mb.id, meta.uid, &body)?;
-                        indexed += 1;
-                    }
-                }
+    let blob_store = FsBlobStore::with_compression(&cfg.storage.data_dir, cfg.storage.compression)
+        .await
+        .context("failed to initialize filesystem blob store")?;
+
+    let fts_dir = cfg
+        .storage
+        .fts_dir
+        .clone()
+        .unwrap_or_else(|| cfg.storage.data_dir.join("fts"));
+    let fts =
+        Arc::new(FtsIndex::open_in_dir(&fts_dir).context("failed to open Tantivy FTS index")?);
+
+    if let Some(ref db_url) = cfg.storage.database_url {
+        info!("Connecting to PostgreSQL mail store");
+        let pg_store = PgMailStore::connect(db_url, blob_store)
+            .await
+            .context("failed to connect to PostgreSQL")?;
+        pg_store
+            .migrate()
+            .await
+            .context("failed to run PostgreSQL migrations")?;
+        serve_with_store(Arc::new(pg_store), fts, tls_config, cfg).await
+    } else {
+        info!(data_dir = %cfg.storage.data_dir.display(), "Starting with InMemoryMailStore + FsBlobStore");
+        let mem_store = Arc::new(InMemoryMailStore::with_blob_store(blob_store));
+        serve_with_store(mem_store, fts, tls_config, cfg).await
+    }
+}
+
+async fn serve_with_store<S: MailStore + 'static>(
+    store: Arc<S>,
+    fts: Arc<FtsIndex>,
+    tls_config: Option<Arc<ServerConfig>>,
+    cfg: Config,
+) -> Result<()> {
+    for acc in &cfg.accounts {
+        store
+            .ensure_account(&acc.email, &acc.password, acc.quota_bytes)
+            .await
+            .with_context(|| format!("failed to ensure bootstrap account {}", acc.email))?;
+        info!(email = %acc.email, "Ensured bootstrap account");
+    }
+
+    let shutdown = CancellationToken::new();
+    let mut handles = Vec::new();
+
+    if cfg.imap.enabled {
+        let listener = TcpListener::bind(cfg.imap.bind).await?;
+        let server = ImapServer::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            ImapConfig {
+                bind_addr: cfg.imap.bind,
+                hostname: cfg.imap.hostname.clone(),
+                tls_config: tls_config.clone(),
+                implicit_tls: false,
+                ..ImapConfig::default()
+            },
+        );
+        let token = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = server.serve_with_shutdown(listener, token).await {
+                warn!(error = %err, "IMAP server exited with error");
             }
-            println!(
-                "Reindexed {indexed} message(s) into {}",
-                cfg.storage.fts_dir.display()
+        }));
+
+        if let Some(imaps_addr) = cfg.imap.imaps_bind {
+            let imaps_listener = TcpListener::bind(imaps_addr).await?;
+            let imaps_server = ImapServer::new(
+                Arc::clone(&store),
+                Some(Arc::clone(&fts)),
+                ImapConfig {
+                    bind_addr: imaps_addr,
+                    hostname: cfg.imap.hostname.clone(),
+                    tls_config: tls_config.clone(),
+                    implicit_tls: true,
+                    ..ImapConfig::default()
+                },
             );
-            Ok(())
-        }
-        Commands::Mailbox { action } => match action {
-            MailboxAction::List { account } => {
-                let cfg = Config::load(cli.config.as_deref())?;
-                let (store, _) = init_store(&cfg).await?;
-                let mailboxes = store.list_mailboxes(&account).await?;
-                println!(
-                    "{:<20} {:>8} {:>8} {:>12} {:>8}",
-                    "MAILBOX", "MESSAGES", "UNSEEN", "UIDVALIDITY", "UIDNEXT"
-                );
-                for mb in mailboxes {
-                    let st = store.mailbox_status(&account, mb.id).await?;
-                    println!(
-                        "{:<20} {:>8} {:>8} {:>12} {:>8}",
-                        mb.name, st.messages, st.unseen, st.uid_validity, st.uid_next
-                    );
+            let token = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                if let Err(err) = imaps_server
+                    .serve_with_shutdown(imaps_listener, token)
+                    .await
+                {
+                    warn!(error = %err, "IMAPS server exited with error");
                 }
-                Ok(())
+            }));
+        }
+    }
+
+    if cfg.pop3.enabled {
+        let listener = TcpListener::bind(cfg.pop3.bind).await?;
+        let server = Pop3Server::new(
+            Arc::clone(&store),
+            Pop3Config {
+                bind_addr: cfg.pop3.bind,
+                hostname: cfg.pop3.hostname.clone(),
+                tls_config: tls_config.clone(),
+                implicit_tls: false,
+                ..Pop3Config::default()
+            },
+        );
+        let token = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = server.serve_with_shutdown(listener, token).await {
+                warn!(error = %err, "POP3 server exited with error");
             }
-        },
+        }));
+
+        if let Some(pop3s_addr) = cfg.pop3.pop3s_bind {
+            let pop3s_listener = TcpListener::bind(pop3s_addr).await?;
+            let pop3s_server = Pop3Server::new(
+                Arc::clone(&store),
+                Pop3Config {
+                    bind_addr: pop3s_addr,
+                    hostname: cfg.pop3.hostname.clone(),
+                    tls_config: tls_config.clone(),
+                    implicit_tls: true,
+                    ..Pop3Config::default()
+                },
+            );
+            let token = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                if let Err(err) = pop3s_server
+                    .serve_with_shutdown(pop3s_listener, token)
+                    .await
+                {
+                    warn!(error = %err, "POP3S server exited with error");
+                }
+            }));
+        }
+    }
+
+    if cfg.lmtp.enabled {
+        let listener = TcpListener::bind(cfg.lmtp.bind).await?;
+        let server = LmtpServer::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            LmtpConfig {
+                bind_addr: cfg.lmtp.bind,
+                hostname: cfg.lmtp.hostname.clone(),
+                max_message_size: cfg.lmtp.max_message_size,
+                ..LmtpConfig::default()
+            },
+        );
+        let token = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = server.serve_with_shutdown(listener, token).await {
+                warn!(error = %err, "LMTP server exited with error");
+            }
+        }));
+    }
+
+    if cfg.managesieve.enabled {
+        let listener = TcpListener::bind(cfg.managesieve.bind).await?;
+        let server = ManageSieveServer::new(
+            Arc::clone(&store),
+            ManageSieveConfig {
+                bind_addr: cfg.managesieve.bind,
+                tls_config: tls_config.clone(),
+                ..ManageSieveConfig::default()
+            },
+        );
+        let token = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = server.serve_with_shutdown(listener, token).await {
+                warn!(error = %err, "ManageSieve server exited with error");
+            }
+        }));
+    }
+
+    if cfg.jmap.enabled {
+        let listener = TcpListener::bind(cfg.jmap.bind).await?;
+        let app = dovecrate_jmap::router(dovecrate_jmap::JmapState {
+            store: Arc::clone(&store),
+            fts: Some(Arc::clone(&fts)),
+            base_url: cfg.jmap.base_url.clone(),
+        });
+        let token = shutdown.clone();
+        info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");
+        handles.push(tokio::spawn(async move {
+            let res = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { token.cancelled().await })
+                .await;
+            if let Err(err) = res {
+                warn!(error = %err, "JMAP server exited with error");
+            }
+        }));
+    }
+
+    wait_for_shutdown_signal().await;
+    info!("Shutdown signal received; draining active connections...");
+    shutdown.cancel();
+
+    for h in handles {
+        let _ = h.await;
+    }
+    info!("dovecrate shut down cleanly");
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
     }
 }

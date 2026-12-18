@@ -1,15 +1,20 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::sync::broadcast;
 
 use crate::error::StoreResult;
+use crate::events::StoreEvent;
 use crate::types::{
-    AppendRequest, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageMeta, QuotaUsage,
-    SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
+    AppendRequest, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId, MessageMeta,
+    QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Core async storage abstraction implemented by in-memory and PostgreSQL backends.
 #[async_trait]
 pub trait MailStore: Send + Sync + std::fmt::Debug {
+    /// Subscribes to live mailbox mutation events for IMAP IDLE and JMAP state updates.
+    fn subscribe(&self) -> broadcast::Receiver<StoreEvent>;
+
     /// Creates an account (with default mailboxes) if it does not already exist.
     async fn ensure_account(
         &self,
@@ -18,7 +23,7 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         quota_bytes: u64,
     ) -> StoreResult<()>;
 
-    /// Verifies credentials for IMAP / `ManageSieve` / JMAP authentication.
+    /// Verifies credentials for IMAP / POP3 / `ManageSieve` / JMAP authentication.
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool>;
 
     /// Lists all accounts currently registered in the store.
@@ -73,7 +78,15 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         mailbox_id: MailboxId,
     ) -> StoreResult<Vec<MessageMeta>>;
 
-    /// Fetches a single message's metadata by UID.
+    /// Lists message metadata records whose MODSEQ is strictly greater than `since_modseq`.
+    async fn list_messages_since_modseq(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        since_modseq: u64,
+    ) -> StoreResult<Vec<MessageMeta>>;
+
+    /// Fetches a single message metadata record by UID.
     async fn get_message_meta(
         &self,
         account: &str,
@@ -95,6 +108,13 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         account: &str,
         mailbox_id: MailboxId,
         uid: u32,
+    ) -> StoreResult<StoredMessage>;
+
+    /// Fetches both metadata and raw body bytes for a message by its UUID.
+    async fn get_message_by_id(
+        &self,
+        account: &str,
+        message_id: MessageId,
     ) -> StoreResult<StoredMessage>;
 
     /// Updates flags on one or more UIDs and returns the updated metadata records.
@@ -124,10 +144,18 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
         dest_mailbox: &str,
     ) -> StoreResult<Vec<u32>>;
 
-    /// Permanently removes all messages marked with `\Deleted` and returns their UIDs.
+    /// Permanently removes all messages marked with \Deleted and returns their UIDs.
     async fn expunge(&self, account: &str, mailbox_id: MailboxId) -> StoreResult<Vec<u32>>;
 
-    /// Searches messages in a mailbox matching `query`, returning matching UIDs.
+    /// Permanently removes only the specified UIDs if marked with \Deleted (UIDPLUS UID EXPUNGE).
+    async fn expunge_uids(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        uids: &[u32],
+    ) -> StoreResult<Vec<u32>>;
+
+    /// Searches messages in a mailbox matching query, returning matching UIDs.
     async fn search_messages(
         &self,
         account: &str,
@@ -153,7 +181,7 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
     /// Lists all Sieve scripts for an account.
     async fn list_sieve_scripts(&self, account: &str) -> StoreResult<Vec<SieveScriptRecord>>;
 
-    /// Sets the active Sieve script (or deactivates all if `name` is `None`).
+    /// Sets the active Sieve script (or deactivates all if name is None).
     async fn set_active_sieve_script(&self, account: &str, name: Option<&str>) -> StoreResult<()>;
 
     /// Deletes a named Sieve script.

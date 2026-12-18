@@ -13,7 +13,14 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+chrono.workspace = true
 dovecrate-store.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

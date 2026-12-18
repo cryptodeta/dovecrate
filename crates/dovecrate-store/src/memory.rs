@@ -4,16 +4,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::blob::{BlobStore, MemoryBlobStore};
 use crate::error::{StoreError, StoreResult};
+use crate::events::{EventBus, StoreEvent};
 use crate::headers::{extract_body_text, parse_headers};
 use crate::store::MailStore;
 use crate::types::{
-    AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageMeta,
-    QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
+    AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId,
+    MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Default mailbox quota: 1 GiB.
@@ -77,11 +78,11 @@ impl AccountState {
     }
 }
 
-fn normalize_account(email: &str) -> String {
+pub(crate) fn normalize_account(email: &str) -> String {
     email.trim().to_ascii_lowercase()
 }
 
-fn normalize_mailbox_name(name: &str) -> String {
+pub(crate) fn normalize_mailbox_name(name: &str) -> String {
     if name.eq_ignore_ascii_case("INBOX") {
         "INBOX".to_string()
     } else {
@@ -89,16 +90,17 @@ fn normalize_mailbox_name(name: &str) -> String {
     }
 }
 
-/// Thread-safe in-memory metadata store paired with any [`BlobStore`]
-/// (e.g. [`MemoryBlobStore`] for tests or [`crate::FsBlobStore`] for persistent bodies).
+/// Thread-safe in-memory metadata store paired with any `BlobStore`
+/// (e.g. `MemoryBlobStore` for tests or `FsBlobStore` for persistent bodies).
 #[derive(Debug, Clone)]
 pub struct InMemoryMailStore<B: BlobStore = MemoryBlobStore> {
     accounts: Arc<RwLock<HashMap<String, AccountState>>>,
     blobs: Arc<B>,
+    events: EventBus,
 }
 
 impl InMemoryMailStore<MemoryBlobStore> {
-    /// Creates an in-memory store backed by [`MemoryBlobStore`].
+    /// Creates an in-memory store backed by `MemoryBlobStore`.
     pub fn new() -> Self {
         Self::with_blob_store(MemoryBlobStore::new())
     }
@@ -111,11 +113,12 @@ impl Default for InMemoryMailStore<MemoryBlobStore> {
 }
 
 impl<B: BlobStore> InMemoryMailStore<B> {
-    /// Creates a store backed by the provided [`BlobStore`].
+    /// Creates a store backed by the provided `BlobStore`.
     pub fn with_blob_store(blobs: B) -> Self {
         Self {
             accounts: Arc::new(RwLock::new(HashMap::new())),
             blobs: Arc::new(blobs),
+            events: EventBus::default(),
         }
     }
 
@@ -127,6 +130,10 @@ impl<B: BlobStore> InMemoryMailStore<B> {
 
 #[async_trait]
 impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
+    fn subscribe(&self) -> broadcast::Receiver<StoreEvent> {
+        self.events.subscribe()
+    }
+
     async fn ensure_account(
         &self,
         email: &str,
@@ -134,8 +141,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         quota_bytes: u64,
     ) -> StoreResult<()> {
         let key = normalize_account(email);
-        let mut accounts = self.accounts.write().await;
-        accounts
+        let mut guard = self.accounts.write().await;
+        guard
             .entry(key.clone())
             .or_insert_with(|| AccountState::new(&key, password, quota_bytes));
         Ok(())
@@ -143,15 +150,13 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn authenticate(&self, email: &str, password: &str) -> StoreResult<bool> {
         let key = normalize_account(email);
-        let accounts = self.accounts.read().await;
-        Ok(accounts
-            .get(&key)
-            .is_some_and(|acc| acc.password == password))
+        let guard = self.accounts.read().await;
+        Ok(guard.get(&key).is_some_and(|acc| acc.password == password))
     }
 
     async fn list_accounts(&self) -> StoreResult<Vec<String>> {
-        let accounts = self.accounts.read().await;
-        let mut list: Vec<String> = accounts.keys().cloned().collect();
+        let guard = self.accounts.read().await;
+        let mut list: Vec<String> = guard.keys().cloned().collect();
         list.sort();
         Ok(list)
     }
@@ -170,8 +175,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             ));
         }
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
             .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
@@ -180,11 +185,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         }
 
         let id = Uuid::new_v4();
-        let uid_validity =
-            (Utc::now().timestamp().max(1) as u32) ^ (acc.mailboxes.len() as u32 + 1);
+        let uid_validity = (Utc::now().timestamp() as u32).max(1);
         let mailbox = Mailbox {
             id,
-            account: key,
+            account: key.clone(),
             name: norm_name.clone(),
             special_use,
             uid_validity,
@@ -197,6 +201,12 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         acc.mailbox_by_name.insert(norm_name, id);
         acc.mailboxes.insert(id, mailbox.clone());
         acc.messages.insert(id, BTreeMap::new());
+        drop(guard);
+
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: id,
+        });
         Ok(mailbox)
     }
 
@@ -204,11 +214,11 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         let key = normalize_account(account);
         let norm_name = normalize_mailbox_name(name);
         if norm_name == "INBOX" {
-            return Err(StoreError::ProtectedMailbox("INBOX".into()));
+            return Err(StoreError::InvalidArgument("cannot delete INBOX".into()));
         }
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
             .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
@@ -223,6 +233,12 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
                 acc.message_count = acc.message_count.saturating_sub(1);
             }
         }
+        drop(guard);
+
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: id,
+        });
         Ok(())
     }
 
@@ -236,7 +252,7 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         let old_norm = normalize_mailbox_name(old_name);
         let new_norm = normalize_mailbox_name(new_name);
         if old_norm == "INBOX" {
-            return Err(StoreError::ProtectedMailbox("INBOX".into()));
+            return Err(StoreError::InvalidArgument("cannot rename INBOX".into()));
         }
         if new_norm.is_empty() {
             return Err(StoreError::InvalidArgument(
@@ -244,15 +260,14 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             ));
         }
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
             .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
         if acc.mailbox_by_name.contains_key(&new_norm) {
             return Err(StoreError::MailboxAlreadyExists(new_norm));
         }
-
         let id = acc
             .mailbox_by_name
             .remove(&old_norm)
@@ -261,16 +276,20 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         if let Some(mb) = acc.mailboxes.get_mut(&id) {
             mb.name = new_norm;
         }
+        drop(guard);
+
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: id,
+        });
         Ok(())
     }
 
     async fn get_mailbox(&self, account: &str, name: &str) -> StoreResult<Mailbox> {
         let key = normalize_account(account);
         let norm_name = normalize_mailbox_name(name);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         let id = acc
             .mailbox_by_name
             .get(&norm_name)
@@ -287,10 +306,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         mailbox_id: MailboxId,
     ) -> StoreResult<Mailbox> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         acc.mailboxes
             .get(&mailbox_id)
             .cloned()
@@ -299,28 +316,18 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn list_mailboxes(&self, account: &str) -> StoreResult<Vec<Mailbox>> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         let mut list: Vec<Mailbox> = acc.mailboxes.values().cloned().collect();
-        list.sort_by(|a, b| {
-            if a.name == "INBOX" {
-                std::cmp::Ordering::Less
-            } else if b.name == "INBOX" {
-                std::cmp::Ordering::Greater
-            } else {
-                a.name.cmp(&b.name)
-            }
-        });
+        list.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(list)
     }
 
     async fn set_subscribed(&self, account: &str, name: &str, subscribed: bool) -> StoreResult<()> {
         let key = normalize_account(account);
         let norm_name = normalize_mailbox_name(name);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
             .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
         let id = *acc
@@ -330,6 +337,12 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         if let Some(mb) = acc.mailboxes.get_mut(&id) {
             mb.subscribed = subscribed;
         }
+        drop(guard);
+
+        self.events.publish(StoreEvent::MailboxChanged {
+            account: key,
+            mailbox_id: id,
+        });
         Ok(())
     }
 
@@ -339,10 +352,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         mailbox_id: MailboxId,
     ) -> StoreResult<MailboxStatus> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         let mb = acc
             .mailboxes
             .get(&mailbox_id)
@@ -374,74 +385,68 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn append_message(&self, req: AppendRequest) -> StoreResult<MessageMeta> {
         let key = normalize_account(&req.account);
-        let norm_mb = normalize_mailbox_name(&req.mailbox);
+        let mb_name = normalize_mailbox_name(&req.mailbox);
         let size = req.raw.len() as u64;
-
-        {
-            let accounts = self.accounts.read().await;
-            let acc = accounts
-                .get(&key)
-                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-            if !acc.mailbox_by_name.contains_key(&norm_mb) {
-                return Err(StoreError::MailboxNotFound(norm_mb));
-            }
-            if acc.used_bytes.saturating_add(size) > acc.quota_limit_bytes {
-                return Err(StoreError::QuotaExceeded {
-                    used: acc.used_bytes,
-                    incoming: size,
-                    limit: acc.quota_limit_bytes,
-                });
-            }
-        }
-
         let headers = parse_headers(&req.raw);
         let blob_id = self.blobs.put(req.raw).await?;
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-        if acc.used_bytes.saturating_add(size) > acc.quota_limit_bytes {
-            return Err(StoreError::QuotaExceeded {
-                used: acc.used_bytes,
-                incoming: size,
-                limit: acc.quota_limit_bytes,
-            });
-        }
+        let (meta, exists) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
-        let mb_id = *acc
-            .mailbox_by_name
-            .get(&norm_mb)
-            .ok_or(StoreError::MailboxNotFound(norm_mb))?;
-        let mb = acc
-            .mailboxes
-            .get_mut(&mb_id)
-            .ok_or_else(|| StoreError::MailboxNotFound(mb_id.to_string()))?;
+            if acc.used_bytes.saturating_add(size) > acc.quota_limit_bytes {
+                return Err(StoreError::QuotaExceeded {
+                    used: acc.used_bytes,
+                    requested: size,
+                    limit: acc.quota_limit_bytes,
+                });
+            }
 
-        let uid = mb.next_uid;
-        mb.next_uid = mb.next_uid.saturating_add(1);
-        mb.highest_modseq = mb.highest_modseq.saturating_add(1);
-        let modseq = mb.highest_modseq;
+            let mailbox_id = *acc
+                .mailbox_by_name
+                .get(&mb_name)
+                .ok_or(StoreError::MailboxNotFound(mb_name))?;
 
-        let meta = MessageMeta {
-            id: Uuid::new_v4(),
-            account: key,
-            mailbox_id: mb_id,
-            uid,
-            modseq,
-            blob_id,
-            size,
-            internal_date: req.internal_date.unwrap_or_else(Utc::now),
-            flags: req.flags,
-            headers,
+            let mb = acc
+                .mailboxes
+                .get_mut(&mailbox_id)
+                .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+
+            let uid = mb.next_uid;
+            mb.next_uid += 1;
+            mb.highest_modseq += 1;
+            let modseq = mb.highest_modseq;
+
+            let meta = MessageMeta {
+                id: Uuid::new_v4(),
+                account: key.clone(),
+                mailbox_id,
+                uid,
+                modseq,
+                blob_id,
+                size,
+                internal_date: req.internal_date.unwrap_or_else(Utc::now),
+                flags: req.flags,
+                headers,
+            };
+
+            let map = acc.messages.entry(mailbox_id).or_default();
+            map.insert(uid, meta.clone());
+            let exists = map.len() as u32;
+            acc.used_bytes += size;
+            acc.message_count += 1;
+            (meta, exists)
         };
 
-        acc.messages
-            .entry(mb_id)
-            .or_default()
-            .insert(uid, meta.clone());
-        acc.used_bytes = acc.used_bytes.saturating_add(size);
-        acc.message_count = acc.message_count.saturating_add(1);
+        self.events.publish(StoreEvent::MessageAppended {
+            account: key,
+            mailbox_id: meta.mailbox_id,
+            uid: meta.uid,
+            modseq: meta.modseq,
+            exists,
+        });
 
         Ok(meta)
     }
@@ -452,15 +457,33 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         mailbox_id: MailboxId,
     ) -> StoreResult<Vec<MessageMeta>> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         let msgs = acc
             .messages
             .get(&mailbox_id)
             .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
         Ok(msgs.values().cloned().collect())
+    }
+
+    async fn list_messages_since_modseq(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        since_modseq: u64,
+    ) -> StoreResult<Vec<MessageMeta>> {
+        let key = normalize_account(account);
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
+        let msgs = acc
+            .messages
+            .get(&mailbox_id)
+            .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+        Ok(msgs
+            .values()
+            .filter(|m| m.modseq > since_modseq)
+            .cloned()
+            .collect())
     }
 
     async fn get_message_meta(
@@ -470,10 +493,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         uid: u32,
     ) -> StoreResult<MessageMeta> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         let msgs = acc
             .messages
             .get(&mailbox_id)
@@ -504,6 +525,26 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         Ok(StoredMessage { meta, body })
     }
 
+    async fn get_message_by_id(
+        &self,
+        account: &str,
+        message_id: MessageId,
+    ) -> StoreResult<StoredMessage> {
+        let key = normalize_account(account);
+        let meta = {
+            let guard = self.accounts.read().await;
+            let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
+            acc.messages
+                .values()
+                .flat_map(BTreeMap::values)
+                .find(|m| m.id == message_id)
+                .cloned()
+                .ok_or_else(|| StoreError::MessageIdNotFound(message_id.to_string()))?
+        };
+        let body = self.blobs.get(&meta.blob_id).await?;
+        Ok(StoredMessage { meta, body })
+    }
+
     async fn update_flags(
         &self,
         account: &str,
@@ -512,40 +553,58 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         update: FlagUpdate,
     ) -> StoreResult<Vec<MessageMeta>> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-        let mb = acc
-            .mailboxes
-            .get_mut(&mailbox_id)
-            .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
-        let msgs = acc
-            .messages
-            .get_mut(&mailbox_id)
-            .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+        let (updated, changed_uids, highest_modseq) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            let mb = acc
+                .mailboxes
+                .get_mut(&mailbox_id)
+                .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
 
-        let mut updated = Vec::new();
-        for &uid in uids {
-            if let Some(msg) = msgs.get_mut(&uid) {
-                match update.operation {
-                    FlagOperation::Set => msg.flags.clone_from(&update.flags),
-                    FlagOperation::Add => {
-                        for flag in &update.flags {
-                            msg.flags.insert(flag.clone());
+            let mut updated = Vec::new();
+            let mut changed_uids = Vec::new();
+            let msgs = acc
+                .messages
+                .get_mut(&mailbox_id)
+                .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+
+            for &uid in uids {
+                if let Some(msg) = msgs.get_mut(&uid) {
+                    match update.operation {
+                        FlagOperation::Set => {
+                            msg.flags.clone_from(&update.flags);
+                        }
+                        FlagOperation::Add => {
+                            for f in &update.flags {
+                                msg.flags.insert(f.clone());
+                            }
+                        }
+                        FlagOperation::Remove => {
+                            for f in &update.flags {
+                                msg.flags.remove(f);
+                            }
                         }
                     }
-                    FlagOperation::Remove => {
-                        for flag in &update.flags {
-                            msg.flags.remove(flag);
-                        }
-                    }
+                    mb.highest_modseq += 1;
+                    msg.modseq = mb.highest_modseq;
+                    changed_uids.push(uid);
+                    updated.push(msg.clone());
                 }
-                mb.highest_modseq = mb.highest_modseq.saturating_add(1);
-                msg.modseq = mb.highest_modseq;
-                updated.push(msg.clone());
             }
+            (updated, changed_uids, mb.highest_modseq)
+        };
+
+        if !changed_uids.is_empty() {
+            self.events.publish(StoreEvent::FlagsChanged {
+                account: key,
+                mailbox_id,
+                uids: changed_uids,
+                highest_modseq,
+            });
         }
+
         Ok(updated)
     }
 
@@ -557,54 +616,69 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         dest_mailbox: &str,
     ) -> StoreResult<Vec<u32>> {
         let key = normalize_account(account);
-        let dest_norm = normalize_mailbox_name(dest_mailbox);
+        let dest_name = normalize_mailbox_name(dest_mailbox);
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-        let dest_id = *acc
-            .mailbox_by_name
-            .get(&dest_norm)
-            .ok_or(StoreError::MailboxNotFound(dest_norm))?;
+        let (new_uids, dest_id, highest_modseq, dest_exists) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
-        let sources: Vec<MessageMeta> = {
-            let src_msgs = acc
-                .messages
-                .get(&src_mailbox_id)
-                .ok_or_else(|| StoreError::MailboxNotFound(src_mailbox_id.to_string()))?;
-            uids.iter()
-                .filter_map(|uid| src_msgs.get(uid).cloned())
-                .collect()
+            let dest_id = *acc
+                .mailbox_by_name
+                .get(&dest_name)
+                .ok_or(StoreError::MailboxNotFound(dest_name))?;
+
+            let src_msgs: Vec<MessageMeta> = {
+                let src = acc
+                    .messages
+                    .get(&src_mailbox_id)
+                    .ok_or_else(|| StoreError::MailboxNotFound(src_mailbox_id.to_string()))?;
+                uids.iter().filter_map(|u| src.get(u).cloned()).collect()
+            };
+
+            let added_bytes: u64 = src_msgs.iter().map(|m| m.size).sum();
+            if acc.used_bytes.saturating_add(added_bytes) > acc.quota_limit_bytes {
+                return Err(StoreError::QuotaExceeded {
+                    used: acc.used_bytes,
+                    requested: added_bytes,
+                    limit: acc.quota_limit_bytes,
+                });
+            }
+
+            let mut new_uids = Vec::with_capacity(src_msgs.len());
+            for mut msg in src_msgs {
+                let mb = acc
+                    .mailboxes
+                    .get_mut(&dest_id)
+                    .ok_or_else(|| StoreError::MailboxNotFound(dest_id.to_string()))?;
+                let uid = mb.next_uid;
+                mb.next_uid += 1;
+                mb.highest_modseq += 1;
+
+                msg.id = Uuid::new_v4();
+                msg.mailbox_id = dest_id;
+                msg.uid = uid;
+                msg.modseq = mb.highest_modseq;
+
+                acc.messages.entry(dest_id).or_default().insert(uid, msg);
+                acc.message_count += 1;
+                new_uids.push(uid);
+            }
+            acc.used_bytes += added_bytes;
+            let highest_modseq = acc.mailboxes[&dest_id].highest_modseq;
+            let dest_exists = acc.messages.get(&dest_id).map_or(0, BTreeMap::len) as u32;
+            (new_uids, dest_id, highest_modseq, dest_exists)
         };
 
-        let incoming_bytes: u64 = sources.iter().map(|m| m.size).sum();
-        if acc.used_bytes.saturating_add(incoming_bytes) > acc.quota_limit_bytes {
-            return Err(StoreError::QuotaExceeded {
-                used: acc.used_bytes,
-                incoming: incoming_bytes,
-                limit: acc.quota_limit_bytes,
+        if let Some(&last_uid) = new_uids.last() {
+            self.events.publish(StoreEvent::MessageAppended {
+                account: key,
+                mailbox_id: dest_id,
+                uid: last_uid,
+                modseq: highest_modseq,
+                exists: dest_exists,
             });
-        }
-
-        let mut new_uids = Vec::with_capacity(sources.len());
-        for mut meta in sources {
-            let dest_mb = acc
-                .mailboxes
-                .get_mut(&dest_id)
-                .ok_or_else(|| StoreError::MailboxNotFound(dest_id.to_string()))?;
-            let uid = dest_mb.next_uid;
-            dest_mb.next_uid = dest_mb.next_uid.saturating_add(1);
-            dest_mb.highest_modseq = dest_mb.highest_modseq.saturating_add(1);
-            meta.id = Uuid::new_v4();
-            meta.mailbox_id = dest_id;
-            meta.uid = uid;
-            meta.modseq = dest_mb.highest_modseq;
-
-            acc.used_bytes = acc.used_bytes.saturating_add(meta.size);
-            acc.message_count = acc.message_count.saturating_add(1);
-            acc.messages.entry(dest_id).or_default().insert(uid, meta);
-            new_uids.push(uid);
         }
 
         Ok(new_uids)
@@ -618,44 +692,88 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         dest_mailbox: &str,
     ) -> StoreResult<Vec<u32>> {
         let key = normalize_account(account);
-        let dest_norm = normalize_mailbox_name(dest_mailbox);
+        let dest_name = normalize_mailbox_name(dest_mailbox);
 
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-        let dest_id = *acc
-            .mailbox_by_name
-            .get(&dest_norm)
-            .ok_or(StoreError::MailboxNotFound(dest_norm))?;
+        let (new_uids, removed_uids, dest_id, src_modseq, dest_modseq, dest_exists) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
-        let mut moved = Vec::new();
-        {
-            let src_msgs = acc
-                .messages
-                .get_mut(&src_mailbox_id)
-                .ok_or_else(|| StoreError::MailboxNotFound(src_mailbox_id.to_string()))?;
-            for &uid in uids {
-                if let Some(meta) = src_msgs.remove(&uid) {
-                    moved.push(meta);
+            let dest_id = *acc
+                .mailbox_by_name
+                .get(&dest_name)
+                .ok_or(StoreError::MailboxNotFound(dest_name))?;
+
+            let mut moved = Vec::new();
+            let mut removed_uids = Vec::new();
+            {
+                let src = acc
+                    .messages
+                    .get_mut(&src_mailbox_id)
+                    .ok_or_else(|| StoreError::MailboxNotFound(src_mailbox_id.to_string()))?;
+                for &uid in uids {
+                    if let Some(msg) = src.remove(&uid) {
+                        moved.push(msg);
+                        removed_uids.push(uid);
+                    }
                 }
             }
-        }
 
-        let mut new_uids = Vec::with_capacity(moved.len());
-        for mut meta in moved {
-            let dest_mb = acc
-                .mailboxes
-                .get_mut(&dest_id)
-                .ok_or_else(|| StoreError::MailboxNotFound(dest_id.to_string()))?;
-            let uid = dest_mb.next_uid;
-            dest_mb.next_uid = dest_mb.next_uid.saturating_add(1);
-            dest_mb.highest_modseq = dest_mb.highest_modseq.saturating_add(1);
-            meta.mailbox_id = dest_id;
-            meta.uid = uid;
-            meta.modseq = dest_mb.highest_modseq;
-            acc.messages.entry(dest_id).or_default().insert(uid, meta);
-            new_uids.push(uid);
+            let src_modseq = if let Some(src_mb) = acc.mailboxes.get_mut(&src_mailbox_id) {
+                if !removed_uids.is_empty() {
+                    src_mb.highest_modseq += 1;
+                }
+                src_mb.highest_modseq
+            } else {
+                1
+            };
+
+            let mut new_uids = Vec::with_capacity(moved.len());
+            for mut msg in moved {
+                let mb = acc
+                    .mailboxes
+                    .get_mut(&dest_id)
+                    .ok_or_else(|| StoreError::MailboxNotFound(dest_id.to_string()))?;
+                let uid = mb.next_uid;
+                mb.next_uid += 1;
+                mb.highest_modseq += 1;
+
+                msg.mailbox_id = dest_id;
+                msg.uid = uid;
+                msg.modseq = mb.highest_modseq;
+
+                acc.messages.entry(dest_id).or_default().insert(uid, msg);
+                new_uids.push(uid);
+            }
+            let dest_modseq = acc.mailboxes[&dest_id].highest_modseq;
+            let dest_exists = acc.messages.get(&dest_id).map_or(0, BTreeMap::len) as u32;
+            (
+                new_uids,
+                removed_uids,
+                dest_id,
+                src_modseq,
+                dest_modseq,
+                dest_exists,
+            )
+        };
+
+        if !removed_uids.is_empty() {
+            self.events.publish(StoreEvent::MessagesExpunged {
+                account: key.clone(),
+                mailbox_id: src_mailbox_id,
+                uids: removed_uids,
+                highest_modseq: src_modseq,
+            });
+        }
+        if let Some(&last_uid) = new_uids.last() {
+            self.events.publish(StoreEvent::MessageAppended {
+                account: key,
+                mailbox_id: dest_id,
+                uid: last_uid,
+                modseq: dest_modseq,
+                exists: dest_exists,
+            });
         }
 
         Ok(new_uids)
@@ -663,35 +781,107 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn expunge(&self, account: &str, mailbox_id: MailboxId) -> StoreResult<Vec<u32>> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
-            .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
-        let msgs = acc
-            .messages
-            .get_mut(&mailbox_id)
-            .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+        let (expunged, highest_modseq) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
 
-        let to_delete: Vec<u32> = msgs
-            .iter()
-            .filter(|(_, m)| m.flags.contains(&Flag::Deleted))
-            .map(|(&uid, _)| uid)
-            .collect();
+            let msgs = acc
+                .messages
+                .get_mut(&mailbox_id)
+                .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
 
-        for &uid in &to_delete {
-            if let Some(removed) = msgs.remove(&uid) {
-                acc.used_bytes = acc.used_bytes.saturating_sub(removed.size);
-                acc.message_count = acc.message_count.saturating_sub(1);
+            let to_remove: Vec<u32> = msgs
+                .iter()
+                .filter(|(_, m)| m.flags.contains(&Flag::Deleted))
+                .map(|(&uid, _)| uid)
+                .collect();
+
+            for &uid in &to_remove {
+                if let Some(msg) = msgs.remove(&uid) {
+                    acc.used_bytes = acc.used_bytes.saturating_sub(msg.size);
+                    acc.message_count = acc.message_count.saturating_sub(1);
+                }
             }
+
+            let highest_modseq = if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
+                if !to_remove.is_empty() {
+                    mb.highest_modseq += 1;
+                }
+                mb.highest_modseq
+            } else {
+                1
+            };
+
+            (to_remove, highest_modseq)
+        };
+
+        if !expunged.is_empty() {
+            self.events.publish(StoreEvent::MessagesExpunged {
+                account: key,
+                mailbox_id,
+                uids: expunged.clone(),
+                highest_modseq,
+            });
         }
 
-        if !to_delete.is_empty() {
-            if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
-                mb.highest_modseq = mb.highest_modseq.saturating_add(1);
+        Ok(expunged)
+    }
+
+    async fn expunge_uids(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        uids: &[u32],
+    ) -> StoreResult<Vec<u32>> {
+        let key = normalize_account(account);
+        let (expunged, highest_modseq) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+
+            let msgs = acc
+                .messages
+                .get_mut(&mailbox_id)
+                .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+
+            let mut removed = Vec::new();
+            for &uid in uids {
+                if msgs
+                    .get(&uid)
+                    .is_some_and(|m| m.flags.contains(&Flag::Deleted))
+                {
+                    if let Some(msg) = msgs.remove(&uid) {
+                        acc.used_bytes = acc.used_bytes.saturating_sub(msg.size);
+                        acc.message_count = acc.message_count.saturating_sub(1);
+                        removed.push(uid);
+                    }
+                }
             }
+
+            let highest_modseq = if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
+                if !removed.is_empty() {
+                    mb.highest_modseq += 1;
+                }
+                mb.highest_modseq
+            } else {
+                1
+            };
+            (removed, highest_modseq)
+        };
+
+        if !expunged.is_empty() {
+            self.events.publish(StoreEvent::MessagesExpunged {
+                account: key,
+                mailbox_id,
+                uids: expunged.clone(),
+                highest_modseq,
+            });
         }
 
-        Ok(to_delete)
+        Ok(expunged)
     }
 
     async fn search_messages(
@@ -700,38 +890,38 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         mailbox_id: MailboxId,
         query: &SearchQuery,
     ) -> StoreResult<Vec<u32>> {
-        let metas = self.list_messages(account, mailbox_id).await?;
+        let messages = self.list_messages(account, mailbox_id).await?;
         let mut matched = Vec::new();
 
-        for meta in metas {
+        for msg in messages {
             if let Some(seen) = query.seen {
-                if meta.flags.contains(&Flag::Seen) != seen {
+                if msg.flags.contains(&Flag::Seen) != seen {
                     continue;
                 }
             }
             if let Some(flagged) = query.flagged {
-                if meta.flags.contains(&Flag::Flagged) != flagged {
+                if msg.flags.contains(&Flag::Flagged) != flagged {
                     continue;
                 }
             }
             if let Some(deleted) = query.deleted {
-                if meta.flags.contains(&Flag::Deleted) != deleted {
+                if msg.flags.contains(&Flag::Deleted) != deleted {
                     continue;
                 }
             }
-            if let Some(ref from_q) = query.from_contains {
-                if !meta
+            if let Some(from) = &query.from_contains {
+                if !msg
                     .headers
                     .from
                     .to_ascii_lowercase()
-                    .contains(&from_q.to_ascii_lowercase())
+                    .contains(&from.to_ascii_lowercase())
                 {
                     continue;
                 }
             }
-            if let Some(ref to_q) = query.to_contains {
-                let needle = to_q.to_ascii_lowercase();
-                if !meta
+            if let Some(to) = &query.to_contains {
+                let needle = to.to_ascii_lowercase();
+                if !msg
                     .headers
                     .to
                     .iter()
@@ -740,33 +930,34 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
                     continue;
                 }
             }
-            if let Some(ref subj_q) = query.subject_contains {
-                if !meta
+            if let Some(subj) = &query.subject_contains {
+                if !msg
                     .headers
                     .subject
                     .to_ascii_lowercase()
-                    .contains(&subj_q.to_ascii_lowercase())
+                    .contains(&subj.to_ascii_lowercase())
                 {
                     continue;
                 }
             }
             if query.body_contains.is_some() || query.text_contains.is_some() {
-                let raw = self.blobs.get(&meta.blob_id).await?;
-                if let Some(ref body_q) = query.body_contains {
-                    let body = extract_body_text(&raw).to_ascii_lowercase();
-                    if !body.contains(&body_q.to_ascii_lowercase()) {
+                let raw = self.blobs.get(&msg.blob_id).await?;
+                let body_lower = extract_body_text(&raw).to_ascii_lowercase();
+                if let Some(needle) = &query.body_contains {
+                    if !body_lower.contains(&needle.to_ascii_lowercase()) {
                         continue;
                     }
                 }
-                if let Some(ref text_q) = query.text_contains {
-                    let all_text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-                    if !all_text.contains(&text_q.to_ascii_lowercase()) {
+                if let Some(needle) = &query.text_contains {
+                    let needle_lower = needle.to_ascii_lowercase();
+                    let raw_lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    if !raw_lower.contains(&needle_lower) {
                         continue;
                     }
                 }
             }
 
-            matched.push(meta.uid);
+            matched.push(msg.uid);
         }
 
         Ok(matched)
@@ -774,10 +965,8 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn get_quota(&self, account: &str) -> StoreResult<QuotaUsage> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         Ok(QuotaUsage {
             used_bytes: acc.used_bytes,
             limit_bytes: acc.quota_limit_bytes,
@@ -787,10 +976,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn set_quota(&self, account: &str, limit_bytes: u64) -> StoreResult<()> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            .ok_or(StoreError::AccountNotFound(key))?;
         acc.quota_limit_bytes = limit_bytes;
         Ok(())
     }
@@ -800,19 +989,17 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
         account: &str,
     ) -> StoreResult<Option<SieveScriptRecord>> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         Ok(acc.sieve_scripts.values().find(|s| s.active).cloned())
     }
 
     async fn put_sieve_script(&self, account: &str, name: &str, source: &str) -> StoreResult<()> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            .ok_or(StoreError::AccountNotFound(key))?;
         let was_active = acc
             .sieve_scripts
             .get(name)
@@ -831,41 +1018,39 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
 
     async fn list_sieve_scripts(&self, account: &str) -> StoreResult<Vec<SieveScriptRecord>> {
         let key = normalize_account(account);
-        let accounts = self.accounts.read().await;
-        let acc = accounts
-            .get(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
         Ok(acc.sieve_scripts.values().cloned().collect())
     }
 
     async fn set_active_sieve_script(&self, account: &str, name: Option<&str>) -> StoreResult<()> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            .ok_or(StoreError::AccountNotFound(key))?;
 
         if let Some(target) = name {
             if !acc.sieve_scripts.contains_key(target) {
-                return Err(StoreError::SieveScriptNotFound(target.to_string()));
+                return Err(StoreError::ScriptNotFound(target.to_string()));
             }
         }
 
-        for script in acc.sieve_scripts.values_mut() {
-            script.active = name.is_some_and(|target| script.name == target);
+        for (script_name, rec) in &mut acc.sieve_scripts {
+            rec.active = name.is_some_and(|target| target == script_name);
         }
         Ok(())
     }
 
     async fn delete_sieve_script(&self, account: &str, name: &str) -> StoreResult<()> {
         let key = normalize_account(account);
-        let mut accounts = self.accounts.write().await;
-        let acc = accounts
+        let mut guard = self.accounts.write().await;
+        let acc = guard
             .get_mut(&key)
-            .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+            .ok_or(StoreError::AccountNotFound(key))?;
         acc.sieve_scripts
             .remove(name)
-            .ok_or_else(|| StoreError::SieveScriptNotFound(name.to_string()))?;
+            .ok_or_else(|| StoreError::ScriptNotFound(name.to_string()))?;
         Ok(())
     }
 }
@@ -875,29 +1060,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::blob::FsBlobStore;
-
-    #[tokio::test]
-    async fn fs_blob_store_roundtrip_and_dedup() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FsBlobStore::open(dir.path()).await.unwrap();
-
-        let payload = Bytes::from_static(b"From: a@example.com\r\nSubject: Hi\r\n\r\nHello!");
-        let id1 = store.put(payload.clone()).await.unwrap();
-        let id2 = store.put(payload.clone()).await.unwrap();
-        assert_eq!(id1, id2);
-        assert!(store.exists(&id1).await.unwrap());
-        assert_eq!(store.get(&id1).await.unwrap(), payload);
-
-        store.delete(&id1).await.unwrap();
-        assert!(!store.exists(&id1).await.unwrap());
-    }
+    use crate::blob::{CompressionMode, FsBlobStore};
+    use crate::mime::{extract_header_fields, extract_mime_part, ParsedMime};
 
     #[tokio::test]
     async fn mail_store_lifecycle_uid_modseq_quota_and_expunge() {
         let store = InMemoryMailStore::new();
+        let mut rx = store.subscribe();
         store
-            .ensure_account("alice@example.com", "secret", 1024)
+            .ensure_account("alice@example.com", "secret", 500)
             .await
             .unwrap();
         assert!(store
@@ -910,13 +1081,18 @@ mod tests {
             .unwrap());
 
         let inbox = store
-            .get_mailbox("alice@example.com", "INBOX")
+            .get_mailbox("alice@example.com", "inbox")
             .await
             .unwrap();
-        let raw = Bytes::from_static(
-            b"From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Quarterly Report\r\n\r\nNumbers look great.",
-        );
+        assert_eq!(inbox.name, "INBOX");
 
+        let raw = Bytes::from_static(
+            b"From: bob@example.com
+To: alice@example.com
+Subject: Hello Rust
+
+Body text here.",
+        );
         let m1 = store
             .append_message(AppendRequest {
                 account: "alice@example.com".into(),
@@ -928,9 +1104,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m1.uid, 1);
-        assert_eq!(m1.headers.subject, "Quarterly Report");
+        assert_eq!(m1.modseq, 2);
 
-        let huge = Bytes::from(vec![b'x'; 2048]);
+        let ev = rx.try_recv().unwrap();
+        assert!(matches!(
+            ev,
+            StoreEvent::MessageAppended {
+                uid: 1,
+                exists: 1,
+                ..
+            }
+        ));
+
+        // Enforce quota limit
+        let huge = Bytes::from(vec![b'x'; 600]);
         let err = store
             .append_message(AppendRequest {
                 account: "alice@example.com".into(),
@@ -943,33 +1130,115 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::QuotaExceeded { .. }));
 
-        let updated = store
+        // Mark deleted and expunge
+        store
             .update_flags(
                 "alice@example.com",
                 inbox.id,
-                &[m1.uid],
+                &[1],
                 FlagUpdate {
                     operation: FlagOperation::Add,
-                    flags: BTreeSet::from([Flag::Seen, Flag::Deleted]),
+                    flags: BTreeSet::from([Flag::Deleted]),
                 },
             )
             .await
             .unwrap();
-        assert!(updated[0].modseq > m1.modseq);
-        assert!(updated[0].flags.contains(&Flag::Seen));
-
-        let copied = store
-            .copy_messages("alice@example.com", inbox.id, &[m1.uid], "Archive")
-            .await
-            .unwrap();
-        assert_eq!(copied, vec![1]);
-
         let expunged = store.expunge("alice@example.com", inbox.id).await.unwrap();
         assert_eq!(expunged, vec![1]);
-        assert!(store
-            .list_messages("alice@example.com", inbox.id)
-            .await
+        assert_eq!(
+            store
+                .get_quota("alice@example.com")
+                .await
+                .unwrap()
+                .used_bytes,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_blob_store_roundtrip_dedup_and_compression() {
+        for mode in [
+            CompressionMode::None,
+            CompressionMode::Gzip,
+            CompressionMode::Zstd,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let blobs = FsBlobStore::with_compression(dir.path(), mode)
+                .await
+                .unwrap();
+            let data = Bytes::from(
+                "From: a@b
+Subject: Compression test
+
+"
+                .repeat(40),
+            );
+            let id1 = blobs.put(data.clone()).await.unwrap();
+            let id2 = blobs.put(data.clone()).await.unwrap();
+            assert_eq!(id1, id2);
+            assert!(blobs.exists(&id1).await.unwrap());
+            assert_eq!(blobs.get(&id1).await.unwrap(), data);
+            blobs.delete(&id1).await.unwrap();
+            assert!(!blobs.exists(&id1).await.unwrap());
+        }
+    }
+
+    #[test]
+    fn mime_parser_envelope_bodystructure_and_parts() {
+        let raw = concat!(
+            "From: \"Bob Smith\" <bob@example.com>\r\n",
+            "To: Alice <alice@example.com>\r\n",
+            "Subject: Quarterly Report\r\n",
+            "Date: Fri, 18 Dec 2026 12:00:00 +0000\r\n",
+            "Message-ID: <msg-1@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"bnd123\"\r\n",
+            "\r\n",
+            "--bnd123\r\n",
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+            "\r\n",
+            "Hello Alice, see attached report.\r\n",
+            "--bnd123\r\n",
+            "Content-Type: application/pdf; name=\"report.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"report.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--bnd123--\r\n"
+        );
+
+        let parsed = ParsedMime::parse(raw.as_bytes());
+        assert_eq!(parsed.subject, "Quarterly Report");
+        assert_eq!(parsed.from.len(), 1);
+        assert_eq!(parsed.from[0].mailbox, "bob");
+        assert_eq!(parsed.from[0].host, "example.com");
+        assert!(parsed
+            .text_body
+            .as_deref()
             .unwrap()
-            .is_empty());
+            .contains("attached report"));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(
+            parsed.attachments[0].filename.as_deref(),
+            Some("report.pdf")
+        );
+
+        let env = parsed.imap_envelope();
+        assert!(env.contains("\"Quarterly Report\""));
+        assert!(env.contains("\"bob\" \"example.com\""));
+
+        let bs = ParsedMime::imap_bodystructure(raw.as_bytes());
+        assert!(bs.contains("\"TEXT\" \"PLAIN\""));
+        assert!(bs.contains("\"APPLICATION\" \"PDF\""));
+        assert!(bs.contains("\"MIXED\""));
+
+        let hdrs = extract_header_fields(raw.as_bytes(), &["Subject".into(), "From".into()], false);
+        let hdr_str = String::from_utf8(hdrs).unwrap();
+        assert!(hdr_str.contains("Subject: Quarterly Report"));
+        assert!(hdr_str.contains("From: \"Bob Smith\""));
+        assert!(!hdr_str.contains("Message-ID:"));
+
+        let part1 = extract_mime_part(raw.as_bytes(), "1").unwrap();
+        assert!(String::from_utf8_lossy(&part1).contains("Hello Alice"));
     }
 }

@@ -1,36 +1,45 @@
-# dovecrate example configuration
-# Copy to dovecrate.toml and customize for your deployment.
+# dovecrate production configuration example
 
 [storage]
-# Content-addressed immutable message body blob storage (Maildir-style atomic writes)
-blob_dir = "./data/blobs"
-# Persistent Tantivy full-text search index directory
-fts_dir = "./data/fts"
-# Optional PostgreSQL connection URL (schema in crates/dovecrate-store/migrations/0001_initial.sql)
-# postgres_url = "postgres://dovecrate:secret@127.0.0.1:5432/dovecrate"
+data_dir = "./dovecrate-data"
+# Optional: persist metadata in PostgreSQL (auto-runs migrations on startup)
+# database_url = "postgres://dovecrate:secret@127.0.0.1:5432/dovecrate"
+# Compression codec for content-addressed SHA-256 blobs: "none", "gzip", or "zstd"
+compression = "zstd"
+
+[tls]
+# Optional PEM certificate chain and private key for STARTTLS / IMAPS / POP3S
+# cert_path = "/etc/dovecrate/fullchain.pem"
+# key_path = "/etc/dovecrate/privkey.pem"
 
 [imap]
 enabled = true
-bind_addr = "127.0.0.1:1143"
-greeting = "dovecrate IMAP4rev2 ready"
+bind = "127.0.0.1:1143"
+# imaps_bind = "127.0.0.1:1993"
+hostname = "mail.example.com"
+
+[pop3]
+enabled = true
+bind = "127.0.0.1:1100"
+# pop3s_bind = "127.0.0.1:1995"
+hostname = "mail.example.com"
 
 [lmtp]
 enabled = true
-bind_addr = "127.0.0.1:2424"
+bind = "127.0.0.1:2424"
 hostname = "mail.example.com"
-max_message_size = 52428800 # 50 MiB
+max_message_size = 52428800
 
 [managesieve]
 enabled = true
-bind_addr = "127.0.0.1:4190"
+bind = "127.0.0.1:4190"
 
 [jmap]
 enabled = true
-bind_addr = "127.0.0.1:8080"
+bind = "127.0.0.1:8080"
 base_url = "http://127.0.0.1:8080"
 
-# Optional bootstrap accounts for local development / testing
 [[accounts]]
 email = "alice@example.com"
 password = "changeme"
-quota_bytes = 1073741824 # 1 GiB
+quota_bytes = 1073741824

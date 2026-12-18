@@ -1,16 +1,21 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use dovecrate_store::DEFAULT_QUOTA_BYTES;
+use anyhow::{bail, Context, Result};
+use dovecrate_store::{CompressionMode, DEFAULT_QUOTA_BYTES};
 use serde::Deserialize;
 
-/// Root configuration loaded from `dovecrate.toml`.
+/// Root configuration loaded from dovecrate.toml.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
+    pub tls: TlsSection,
+    #[serde(default)]
     pub imap: ImapSection,
+    #[serde(default)]
+    pub pop3: Pop3Section,
     #[serde(default)]
     pub lmtp: LmtpSection,
     #[serde(default)]
@@ -22,81 +27,126 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads configuration from a TOML file, or returns defaults if `path` is `None`.
-    pub fn load(path: Option<&Path>) -> Result<Self, Box<dyn std::error::Error>> {
-        match path {
+    /// Loads configuration from a TOML file, or returns defaults if path is None.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let cfg = match path {
             Some(p) => {
-                let raw = std::fs::read_to_string(p)?;
-                let cfg: Self = toml::from_str(&raw)?;
-                Ok(cfg)
+                let raw = std::fs::read_to_string(p)
+                    .with_context(|| format!("failed to read config file {}", p.display()))?;
+                toml::from_str(&raw)
+                    .with_context(|| format!("failed to parse TOML config {}", p.display()))?
             }
-            None => Ok(Self::default()),
+            None => Self::default(),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates configuration invariants at startup.
+    pub fn validate(&self) -> Result<()> {
+        if self.tls.cert_path.is_some() != self.tls.key_path.is_some() {
+            bail!("tls.cert_path and tls.key_path must both be set or both omitted");
         }
+        if (self.imap.imaps_bind.is_some() || self.pop3.pop3s_bind.is_some())
+            && self.tls.cert_path.is_none()
+        {
+            bail!("imaps_bind / pop3s_bind require tls.cert_path and tls.key_path");
+        }
+        if self.lmtp.max_message_size == 0 {
+            bail!("lmtp.max_message_size must be > 0");
+        }
+        for acc in &self.accounts {
+            if !acc.email.contains('@') {
+                bail!("invalid bootstrap account email: {}", acc.email);
+            }
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
-    #[serde(default = "default_blob_dir")]
-    pub blob_dir: PathBuf,
-    #[serde(default = "default_fts_dir")]
-    pub fts_dir: PathBuf,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
     #[serde(default)]
-    pub postgres_url: Option<String>,
+    pub fts_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub database_url: Option<String>,
+    #[serde(default)]
+    pub compression: CompressionMode,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            blob_dir: default_blob_dir(),
-            fts_dir: default_fts_dir(),
-            postgres_url: None,
+            data_dir: default_data_dir(),
+            fts_dir: None,
+            database_url: None,
+            compression: CompressionMode::None,
         }
     }
 }
 
-fn default_blob_dir() -> PathBuf {
-    PathBuf::from("./data/blobs")
-}
-
-fn default_fts_dir() -> PathBuf {
-    PathBuf::from("./data/fts")
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TlsSection {
+    #[serde(default)]
+    pub cert_path: Option<PathBuf>,
+    #[serde(default)]
+    pub key_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImapSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_imap_addr")]
-    pub bind_addr: SocketAddr,
-    #[serde(default = "default_imap_greeting")]
-    pub greeting: String,
+    #[serde(default = "default_imap_bind")]
+    pub bind: SocketAddr,
+    #[serde(default)]
+    pub imaps_bind: Option<SocketAddr>,
+    #[serde(default = "default_hostname")]
+    pub hostname: String,
 }
 
 impl Default for ImapSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            bind_addr: default_imap_addr(),
-            greeting: default_imap_greeting(),
+            bind: default_imap_bind(),
+            imaps_bind: None,
+            hostname: default_hostname(),
         }
     }
 }
 
-fn default_imap_addr() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 1143))
+#[derive(Debug, Clone, Deserialize)]
+pub struct Pop3Section {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_pop3_bind")]
+    pub bind: SocketAddr,
+    #[serde(default)]
+    pub pop3s_bind: Option<SocketAddr>,
+    #[serde(default = "default_hostname")]
+    pub hostname: String,
 }
 
-fn default_imap_greeting() -> String {
-    "dovecrate IMAP4rev2 ready".into()
+impl Default for Pop3Section {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_pop3_bind(),
+            pop3s_bind: None,
+            hostname: default_hostname(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LmtpSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_lmtp_addr")]
-    pub bind_addr: SocketAddr,
+    #[serde(default = "default_lmtp_bind")]
+    pub bind: SocketAddr,
     #[serde(default = "default_hostname")]
     pub hostname: String,
     #[serde(default = "default_max_msg_size")]
@@ -107,52 +157,36 @@ impl Default for LmtpSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            bind_addr: default_lmtp_addr(),
+            bind: default_lmtp_bind(),
             hostname: default_hostname(),
             max_message_size: default_max_msg_size(),
         }
     }
 }
 
-fn default_lmtp_addr() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 2424))
-}
-
-fn default_hostname() -> String {
-    "localhost".into()
-}
-
-fn default_max_msg_size() -> usize {
-    50 * 1024 * 1024
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct ManageSieveSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_sieve_addr")]
-    pub bind_addr: SocketAddr,
+    #[serde(default = "default_sieve_bind")]
+    pub bind: SocketAddr,
 }
 
 impl Default for ManageSieveSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            bind_addr: default_sieve_addr(),
+            bind: default_sieve_bind(),
         }
     }
-}
-
-fn default_sieve_addr() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 4190))
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JmapSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_jmap_addr")]
-    pub bind_addr: SocketAddr,
+    #[serde(default = "default_jmap_bind")]
+    pub bind: SocketAddr,
     #[serde(default = "default_jmap_base_url")]
     pub base_url: String,
 }
@@ -161,22 +195,10 @@ impl Default for JmapSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            bind_addr: default_jmap_addr(),
+            bind: default_jmap_bind(),
             base_url: default_jmap_base_url(),
         }
     }
-}
-
-fn default_jmap_addr() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 8080))
-}
-
-fn default_jmap_base_url() -> String {
-    "http://127.0.0.1:8080".into()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +209,62 @@ pub struct BootstrapAccount {
     pub quota_bytes: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("./dovecrate-data")
+}
+fn default_hostname() -> String {
+    "localhost".into()
+}
+fn default_imap_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 1143))
+}
+fn default_pop3_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 1100))
+}
+fn default_lmtp_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 2424))
+}
+fn default_sieve_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 4190))
+}
+fn default_jmap_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
+}
+fn default_jmap_base_url() -> String {
+    "http://127.0.0.1:8080".into()
+}
+fn default_max_msg_size() -> usize {
+    50 * 1024 * 1024
+}
 fn default_quota() -> u64 {
     DEFAULT_QUOTA_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_validation_catches_incomplete_tls_and_bad_email() {
+        let mut cfg = Config::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.tls.cert_path = Some(PathBuf::from("/tmp/cert.pem"));
+        assert!(cfg.validate().is_err());
+
+        cfg.tls.cert_path = None;
+        cfg.imap.imaps_bind = Some(SocketAddr::from(([127, 0, 0, 1], 1993)));
+        assert!(cfg.validate().is_err());
+
+        cfg.imap.imaps_bind = None;
+        cfg.accounts.push(BootstrapAccount {
+            email: "not-an-email".into(),
+            password: "x".into(),
+            quota_bytes: 100,
+        });
+        assert!(cfg.validate().is_err());
+    }
 }

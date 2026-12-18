@@ -1,23 +1,36 @@
-//! Core mail storage abstractions, content-addressed blob storage,
-//! RFC 5322 header parsing, and PostgreSQL schema migrations for `dovecrate`.
+#![forbid(unsafe_code)]
+//! Core mailbox, message, UID/MODSEQ, quota, MIME parser, event bus, TLS, and blob/PostgreSQL storage engine for dovecrate.
 
-pub mod blob;
-pub mod error;
-pub mod headers;
-pub mod memory;
-pub mod store;
-pub mod types;
+mod blob;
+mod error;
+mod events;
+mod headers;
+mod memory;
+mod mime;
+mod postgres;
+mod store;
+mod tls;
+mod types;
 
-pub use blob::{sha256_hex, BlobStore, FsBlobStore, MemoryBlobStore};
+pub use blob::{
+    sha256_hex, BlobStore, CompressionMode, FsBlobStore, InMemoryBlobStore, MemoryBlobStore,
+};
 pub use error::{StoreError, StoreResult};
+pub use events::{EventBus, StoreEvent};
 pub use headers::{extract_body_text, parse_headers, split_headers_and_body};
 pub use memory::{InMemoryMailStore, DEFAULT_QUOTA_BYTES};
+pub use mime::{
+    extract_header_fields, extract_mime_part, strip_html_tags, AttachmentMeta, EmailAddress,
+    ParsedMime,
+};
+pub use postgres::PgMailStore;
 pub use store::MailStore;
+pub use tls::{
+    build_tls_server_config, ensure_crypto_provider, load_tls_server_config,
+    load_tls_server_config_from_pem,
+};
 pub use types::{
     AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId,
     MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse,
     StoredMessage,
 };
-
-/// Embedded PostgreSQL initial schema SQL (`migrations/0001_initial.sql`).
-pub const POSTGRES_INITIAL_MIGRATION: &str = include_str!("../migrations/0001_initial.sql");

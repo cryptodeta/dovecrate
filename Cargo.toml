@@ -6,19 +6,20 @@ members = [
     "crates/dovecrate-sieve",
     "crates/dovecrate-lmtp",
     "crates/dovecrate-imap",
+    "crates/dovecrate-pop3",
     "crates/dovecrate-jmap",
     "crates/dovecrate-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.82"
 authors = ["Foisal Islam <foisalislambd@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/foisalislambd/dovecrate"
 homepage = "https://github.com/foisalislambd/dovecrate"
-keywords = ["imap", "lmtp", "jmap", "sieve", "mail"]
+keywords = ["imap", "pop3", "lmtp", "jmap", "sieve"]
 categories = ["network-programming", "email"]
 
 [workspace.dependencies]
@@ -27,27 +28,38 @@ dovecrate-fts = { path = "crates/dovecrate-fts" }
 dovecrate-sieve = { path = "crates/dovecrate-sieve" }
 dovecrate-lmtp = { path = "crates/dovecrate-lmtp" }
 dovecrate-imap = { path = "crates/dovecrate-imap" }
+dovecrate-pop3 = { path = "crates/dovecrate-pop3" }
 dovecrate-jmap = { path = "crates/dovecrate-jmap" }
 
+anyhow = "1"
 async-trait = "0.1"
 axum = "0.7"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
+mail-parser = "0.9"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "chrono", "json", "migrate"] }
 tantivy = "0.22"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zstd = "0.13"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -63,5 +75,9 @@ must_use_candidate = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+naive_bytecount = "allow"
+similar_names = "allow"
+format_push_string = "allow"
 too_many_lines = "allow"
 struct_excessive_bools = "allow"

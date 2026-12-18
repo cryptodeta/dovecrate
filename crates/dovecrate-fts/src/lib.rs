@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Built-in full-text email search engine powered by [`tantivy`].
 //!
 //! Modern Rust replacement for Dovecot Flatcurve / Apache Solr in Mailcow.
@@ -7,7 +8,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use dovecrate_store::{extract_body_text, parse_headers, MailboxId};
+use dovecrate_store::{parse_headers, MailboxId, ParsedMime};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::{BooleanQuery, Occur, Query, QueryParser, TermQuery};
@@ -223,7 +224,8 @@ impl FtsIndex {
         raw: &[u8],
     ) -> FtsResult<()> {
         let parsed = parse_headers(raw);
-        let body = extract_body_text(raw);
+        let mime = ParsedMime::parse(raw);
+        let body = mime.searchable_text();
         let headers_flat = parsed
             .all
             .iter()

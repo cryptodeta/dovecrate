@@ -1,6 +1,6 @@
 [package]
 name = "dovecrate-store"
-description = "Core mailbox, message, UID/MODSEQ, quota, and blob storage engine for dovecrate"
+description = "Core mailbox, message, UID/MODSEQ, quota, MIME, event bus, and blob/PostgreSQL storage engine for dovecrate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,14 +15,21 @@ workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
+mail-parser.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true

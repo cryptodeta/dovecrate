@@ -1,6 +1,6 @@
 [package]
 name = "dovecrate-imap"
-description = "Async Tokio IMAP4rev1/rev2 server for dovecrate"
+description = "Async Tokio IMAP4rev1/rev2 + IMAPS + STARTTLS + IDLE server for dovecrate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,16 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 dovecrate-fts.workspace = true
 dovecrate-store.workspace = true
+rustls.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+dovecrate-lmtp.workspace = true
+rcgen.workspace = true

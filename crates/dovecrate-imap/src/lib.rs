@@ -1,4 +1,5 @@
-//! Async Tokio IMAP4rev1/rev2 server for `dovecrate`.
+#![forbid(unsafe_code)]
+//! Async Tokio IMAP4rev1/rev2 + IMAPS + STARTTLS + IDLE server for dovecrate.
 
 pub mod parser;
 pub mod server;
@@ -8,11 +9,18 @@ pub use server::{handle_imap_session, ImapConfig, ImapServer};
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use dovecrate_fts::FtsIndex;
-    use dovecrate_store::{InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES};
+    use dovecrate_lmtp::{LmtpConfig, LmtpServer};
+    use dovecrate_store::{
+        load_tls_server_config_from_pem, InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsConnector;
 
     use super::*;
 
@@ -33,8 +41,30 @@ mod tests {
         lines
     }
 
+    fn test_tls_pair() -> (Arc<rustls::ServerConfig>, Arc<ClientConfig>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let key_pem = cert.key_pair.serialize_pem();
+        let server_cfg =
+            load_tls_server_config_from_pem(cert_pem.as_bytes(), key_pem.as_bytes()).unwrap();
+
+        let mut root_store = RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(cert.cert.der().to_vec()))
+            .unwrap();
+        #[allow(deprecated)]
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        (server_cfg, client_cfg)
+    }
+
     #[tokio::test]
-    async fn imap_full_session_login_append_fetch_search_store_move_expunge() {
+    async fn imap_e2e_lmtp_sieve_fts_envelope_bodystructure_peek_move_expunge() {
         let store = Arc::new(InMemoryMailStore::new());
         let fts = Arc::new(FtsIndex::open_in_ram().unwrap());
         store
@@ -42,99 +72,343 @@ mod tests {
             .await
             .unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = ImapServer::new(
+        store
+            .put_sieve_script(
+                "alice@example.com",
+                "main",
+                r#"require ["fileinto"]; if header :contains "Subject" "Quarterly" { fileinto "Finance"; }"#,
+            )
+            .await
+            .unwrap();
+        store
+            .set_active_sieve_script("alice@example.com", Some("main"))
+            .await
+            .unwrap();
+
+        let lmtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lmtp_addr = lmtp_listener.local_addr().unwrap();
+        let lmtp_server = LmtpServer::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            LmtpConfig::default(),
+        );
+        let lmtp_handle = tokio::spawn(async move {
+            let _ = lmtp_server.serve(lmtp_listener).await;
+        });
+
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_addr = imap_listener.local_addr().unwrap();
+        let imap_server = ImapServer::new(
             Arc::clone(&store),
             Some(Arc::clone(&fts)),
             ImapConfig::default(),
         );
-        let handle = tokio::spawn(async move {
-            let _ = server.serve(listener).await;
+        let imap_handle = tokio::spawn(async move {
+            let _ = imap_server.serve(imap_listener).await;
         });
 
-        let stream = TcpStream::connect(addr).await.unwrap();
+        {
+            let stream = TcpStream::connect(lmtp_addr).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"LHLO mx.example.com\r\n").await.unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line.starts_with("250 ") {
+                    break;
+                }
+            }
+            w.write_all(b"MAIL FROM:<cfo@example.com>\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"RCPT TO:<alice@example.com>\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            w.write_all(b"DATA\r\n").await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let raw_mail = concat!(
+                "From: CFO <cfo@example.com>\r\n",
+                "To: Alice <alice@example.com>\r\n",
+                "Subject: Quarterly Revenue Report\r\n",
+                "Message-ID: <q4-rev@example.com>\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/alternative; boundary=\"alt1\"\r\n",
+                "\r\n",
+                "--alt1\r\n",
+                "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+                "\r\n",
+                "Revenue grew by 42 percent this quarter.\r\n",
+                "--alt1\r\n",
+                "Content-Type: text/html; charset=\"utf-8\"\r\n",
+                "\r\n",
+                "<p>Revenue grew by <b>42 percent</b>.</p>\r\n",
+                "--alt1--\r\n",
+                ".\r\n"
+            );
+            w.write_all(raw_mail.as_bytes()).await.unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("250 2.0.0") && line.contains("Finance"));
+            w.write_all(b"QUIT\r\n").await.unwrap();
+        }
+
+        let stream = TcpStream::connect(imap_addr).await.unwrap();
         let (r, mut w) = stream.into_split();
         let mut reader = BufReader::new(r);
         let mut greeting = String::new();
         reader.read_line(&mut greeting).await.unwrap();
-        assert!(greeting.contains("IMAP4rev2"));
+        assert!(greeting.contains("IDLE"));
 
-        // LOGIN
-        w.write_all(b"A001 LOGIN alice@example.com secret\r\n")
+        w.write_all(b"A01 LOGIN alice@example.com secret\r\n")
             .await
             .unwrap();
-        let resp = read_until_tag(&mut reader, "A001").await;
-        assert!(resp.last().unwrap().starts_with("A001 OK"));
+        assert!(read_until_tag(&mut reader, "A01")
+            .await
+            .last()
+            .unwrap()
+            .starts_with("A01 OK"));
 
-        // NAMESPACE & LIST
-        w.write_all(b"A002 NAMESPACE\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A002").await;
-        assert!(resp.iter().any(|l| l.starts_with("* NAMESPACE")));
-
-        w.write_all(b"A003 LIST \"\" \"*\"\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A003").await;
-        assert!(resp.iter().any(|l| l.contains("INBOX")));
-
-        // APPEND message with non-sync literal
-        let msg = b"From: bob@example.com\r\nTo: alice@example.com\r\nSubject: Rust Mail\r\n\r\nWelcome to dovecrate IMAP!";
-        w.write_all(format!("A004 APPEND INBOX (\\Seen) {{{}+}}\r\n", msg.len()).as_bytes())
+        w.write_all(b"A02 LIST \"\" \"*\" RETURN (STATUS (MESSAGES UNSEEN))\r\n")
             .await
             .unwrap();
-        w.write_all(msg).await.unwrap();
-        w.write_all(b"\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A004").await;
-        assert!(resp.last().unwrap().contains("APPENDUID"));
+        let list_resp = read_until_tag(&mut reader, "A02").await.join("\n");
+        assert!(list_resp.contains("* STATUS \"Finance\" (MESSAGES 1 UNSEEN 1)"));
 
-        // SELECT INBOX
-        w.write_all(b"A005 SELECT INBOX\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A005").await;
-        assert!(resp.iter().any(|l| l == "* 1 EXISTS"));
+        w.write_all(b"A03 SELECT Finance\r\n").await.unwrap();
+        let sel = read_until_tag(&mut reader, "A03").await;
+        assert!(sel.iter().any(|l| l == "* 1 EXISTS"));
 
-        // FETCH UID, FLAGS, BODY[]
-        w.write_all(b"A006 FETCH 1 (UID FLAGS BODY[])\r\n")
+        w.write_all(b"A04 UID SEARCH TEXT revenue\r\n")
             .await
             .unwrap();
-        let resp = read_until_tag(&mut reader, "A006").await;
-        let joined = resp.join("\n");
-        assert!(joined.contains("UID 1"));
-        assert!(joined.contains("Welcome to dovecrate IMAP!"));
+        let srch = read_until_tag(&mut reader, "A04").await;
+        assert!(srch.iter().any(|l| l == "* SEARCH 1"));
 
-        // SEARCH via Tantivy FTS
-        w.write_all(b"A007 UID SEARCH TEXT dovecrate\r\n")
+        w.write_all(
+            b"A05 FETCH 1 (UID ENVELOPE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (Subject From)])\r\n",
+        )
+        .await
+        .unwrap();
+        let fetched = read_until_tag(&mut reader, "A05").await.join("\n");
+        assert!(fetched.contains("ENVELOPE"));
+        assert!(fetched.contains("Quarterly Revenue Report"));
+        assert!(fetched.contains("BODYSTRUCTURE"));
+        assert!(fetched.contains("ALTERNATIVE"));
+        assert!(fetched.contains("Subject: Quarterly Revenue Report"));
+
+        w.write_all(b"A06 MOVE 1 Archive\r\n").await.unwrap();
+        let mv = read_until_tag(&mut reader, "A06").await;
+        assert!(mv.iter().any(|l| l == "* 1 EXPUNGE"));
+        assert!(mv.last().unwrap().contains("COPYUID"));
+
+        w.write_all(b"A07 LOGOUT\r\n").await.unwrap();
+        let _ = read_until_tag(&mut reader, "A07").await;
+
+        lmtp_handle.abort();
+        imap_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn imap_live_idle_receives_exists_on_concurrent_lmtp_delivery() {
+        let store = Arc::new(InMemoryMailStore::new());
+        let fts = Arc::new(FtsIndex::open_in_ram().unwrap());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
             .await
             .unwrap();
-        let resp = read_until_tag(&mut reader, "A007").await;
-        assert!(resp.iter().any(|l| l == "* SEARCH 1"));
 
-        // STORE +FLAGS (Flagged Deleted)
-        w.write_all(b"A008 STORE 1 +FLAGS (\\Flagged \\Deleted)\r\n")
+        let lmtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lmtp_addr = lmtp_listener.local_addr().unwrap();
+        let lmtp_server = LmtpServer::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            LmtpConfig::default(),
+        );
+        let lmtp_handle = tokio::spawn(async move {
+            let _ = lmtp_server.serve(lmtp_listener).await;
+        });
+
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_addr = imap_listener.local_addr().unwrap();
+        let imap_server = ImapServer::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            ImapConfig::default(),
+        );
+        let imap_handle = tokio::spawn(async move {
+            let _ = imap_server.serve(imap_listener).await;
+        });
+
+        let stream = TcpStream::connect(imap_addr).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+
+        w.write_all(b"I01 LOGIN alice@example.com secret\r\n")
             .await
             .unwrap();
-        let resp = read_until_tag(&mut reader, "A008").await;
-        assert!(resp.iter().any(|l| l.contains("\\Flagged")));
+        let _ = read_until_tag(&mut reader, "I01").await;
 
-        // COPY to Archive & EXPUNGE from INBOX
-        w.write_all(b"A009 COPY 1 Archive\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A009").await;
-        assert!(resp.last().unwrap().starts_with("A009 OK"));
+        w.write_all(b"I02 SELECT INBOX\r\n").await.unwrap();
+        let _ = read_until_tag(&mut reader, "I02").await;
 
-        w.write_all(b"A010 EXPUNGE\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A010").await;
-        assert!(resp.iter().any(|l| l == "* 1 EXPUNGE"));
+        w.write_all(b"I03 IDLE\r\n").await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(
+            line.starts_with("+ idling"),
+            "expected + idling, got: {line}"
+        );
 
-        // STATUS Archive should show 1 message
-        w.write_all(b"A011 STATUS Archive (MESSAGES UIDNEXT)\r\n")
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let s = TcpStream::connect(lmtp_addr).await.unwrap();
+            let (lr, mut lw) = s.into_split();
+            let mut lreader = BufReader::new(lr);
+            let mut l = String::new();
+            lreader.read_line(&mut l).await.unwrap();
+            lw.write_all(b"LHLO test\r\n").await.unwrap();
+            loop {
+                l.clear();
+                lreader.read_line(&mut l).await.unwrap();
+                if l.starts_with("250 ") {
+                    break;
+                }
+            }
+            lw.write_all(b"MAIL FROM:<ping@example.com>\r\n")
+                .await
+                .unwrap();
+            l.clear();
+            lreader.read_line(&mut l).await.unwrap();
+            lw.write_all(b"RCPT TO:<alice@example.com>\r\n")
+                .await
+                .unwrap();
+            l.clear();
+            lreader.read_line(&mut l).await.unwrap();
+            lw.write_all(b"DATA\r\n").await.unwrap();
+            l.clear();
+            lreader.read_line(&mut l).await.unwrap();
+            lw.write_all(
+                b"From: ping@example.com\r\nSubject: Realtime Push\r\n\r\nHello IDLE!\r\n.\r\n",
+            )
             .await
             .unwrap();
-        let resp = read_until_tag(&mut reader, "A011").await;
-        assert!(resp.iter().any(|l| l.contains("MESSAGES 1")));
+            l.clear();
+            lreader.read_line(&mut l).await.unwrap();
+            lw.write_all(b"QUIT\r\n").await.unwrap();
+        });
 
-        // LOGOUT
-        w.write_all(b"A012 LOGOUT\r\n").await.unwrap();
-        let resp = read_until_tag(&mut reader, "A012").await;
-        assert!(resp.last().unwrap().starts_with("A012 OK"));
+        // Client should immediately receive "* 1 EXISTS" while idling
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim(), "* 1 EXISTS");
 
-        handle.abort();
+        w.write_all(b"DONE\r\n").await.unwrap();
+        let done_lines = read_until_tag(&mut reader, "I03").await;
+        assert!(done_lines.last().unwrap().starts_with("I03 OK"));
+
+        lmtp_handle.abort();
+        imap_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn imap_starttls_and_implicit_imaps() {
+        let (server_cfg, client_cfg) = test_tls_pair();
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+
+        let imaps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imaps_addr = imaps_listener.local_addr().unwrap();
+        let imaps_server = ImapServer::new(
+            Arc::clone(&store),
+            None,
+            ImapConfig {
+                tls_config: Some(Arc::clone(&server_cfg)),
+                implicit_tls: true,
+                ..ImapConfig::default()
+            },
+        );
+        let h1 = tokio::spawn(async move {
+            let _ = imaps_server.serve(imaps_listener).await;
+        });
+
+        let tcp = TcpStream::connect(imaps_addr).await.unwrap();
+        let connector = TlsConnector::from(Arc::clone(&client_cfg));
+        let tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (r, mut w) = tokio::io::split(tls);
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.contains("IMAP4rev2"));
+        w.write_all(b"T1 LOGIN alice@example.com secret\r\n")
+            .await
+            .unwrap();
+        assert!(read_until_tag(&mut reader, "T1")
+            .await
+            .last()
+            .unwrap()
+            .starts_with("T1 OK"));
+        h1.abort();
+
+        let starttls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let starttls_addr = starttls_listener.local_addr().unwrap();
+        let starttls_server = ImapServer::new(
+            Arc::clone(&store),
+            None,
+            ImapConfig {
+                tls_config: Some(server_cfg),
+                implicit_tls: false,
+                ..ImapConfig::default()
+            },
+        );
+        let h2 = tokio::spawn(async move {
+            let _ = starttls_server.serve(starttls_listener).await;
+        });
+
+        let tcp2 = TcpStream::connect(starttls_addr).await.unwrap();
+        let mut br = BufReader::new(tcp2);
+        line.clear();
+        br.read_line(&mut line).await.unwrap();
+        assert!(line.contains("STARTTLS"));
+
+        br.get_mut().write_all(b"S1 STARTTLS\r\n").await.unwrap();
+        line.clear();
+        br.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("S1 OK"));
+
+        let tcp2_inner = br.into_inner();
+        let tls2 = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2_inner)
+            .await
+            .unwrap();
+        let (r2, mut w2) = tokio::io::split(tls2);
+        let mut reader2 = BufReader::new(r2);
+        w2.write_all(b"S2 LOGIN alice@example.com secret\r\n")
+            .await
+            .unwrap();
+        assert!(read_until_tag(&mut reader2, "S2")
+            .await
+            .last()
+            .unwrap()
+            .starts_with("S2 OK"));
+        h2.abort();
     }
 }
