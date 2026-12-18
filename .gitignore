@@ -6,3 +6,5 @@ dovecrate.toml
 data/
 *.db
 *.log
+reference/
+tools/__pycache__/
