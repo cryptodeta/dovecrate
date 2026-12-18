@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-use crate::ast::{AddressPart, Command, MatchType, Script, SizeComparator, Test, VacationParams};
+use crate::ast::{
+    AddressPart, Command, MatchType, Script, SetModifier, SizeComparator, Test, VacationParams,
+};
 
 /// Errors returned while lexing or parsing a Sieve script.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -353,6 +355,34 @@ impl Parser {
                 self.expect(&Token::Semi)?;
                 Ok(Command::SetFlag(flags))
             }
+            "removeflag" => {
+                let flags = self.parse_string_list()?;
+                self.expect(&Token::Semi)?;
+                Ok(Command::RemoveFlag(flags))
+            }
+            "set" => {
+                let mut modifiers = Vec::new();
+                while let Some(Token::Tag(tag)) = self.peek().cloned() {
+                    self.next()?;
+                    match tag.as_str() {
+                        "lower" => modifiers.push(SetModifier::Lower),
+                        "upper" => modifiers.push(SetModifier::Upper),
+                        "lowerfirst" => modifiers.push(SetModifier::LowerFirst),
+                        "upperfirst" => modifiers.push(SetModifier::UpperFirst),
+                        "quotewildcard" => modifiers.push(SetModifier::QuoteWildcard),
+                        "length" => modifiers.push(SetModifier::Length),
+                        _ => {}
+                    }
+                }
+                let name = self.expect_string()?;
+                let value = self.expect_string()?;
+                self.expect(&Token::Semi)?;
+                Ok(Command::Set {
+                    modifiers,
+                    name,
+                    value,
+                })
+            }
             "vacation" => {
                 let mut days = None;
                 let mut subject = None;
@@ -444,6 +474,7 @@ impl Parser {
                         "is" => match_type = MatchType::Is,
                         "contains" => match_type = MatchType::Contains,
                         "matches" => match_type = MatchType::Matches,
+                        "regex" => match_type = MatchType::Regex,
                         "comparator" => {
                             let _ = self.expect_string()?;
                         }
@@ -467,9 +498,12 @@ impl Parser {
                         "all" => part = AddressPart::All,
                         "localpart" => part = AddressPart::LocalPart,
                         "domain" => part = AddressPart::Domain,
+                        "user" => part = AddressPart::User,
+                        "detail" => part = AddressPart::Detail,
                         "is" => match_type = MatchType::Is,
                         "contains" => match_type = MatchType::Contains,
                         "matches" => match_type = MatchType::Matches,
+                        "regex" => match_type = MatchType::Regex,
                         "comparator" => {
                             let _ = self.expect_string()?;
                         }
@@ -482,6 +516,82 @@ impl Parser {
                     part,
                     match_type,
                     headers,
+                    keys,
+                })
+            }
+            "envelope" => {
+                let mut part = AddressPart::All;
+                let mut match_type = MatchType::Is;
+                while let Some(Token::Tag(tag)) = self.peek().cloned() {
+                    self.next()?;
+                    match tag.as_str() {
+                        "all" => part = AddressPart::All,
+                        "localpart" => part = AddressPart::LocalPart,
+                        "domain" => part = AddressPart::Domain,
+                        "user" => part = AddressPart::User,
+                        "detail" => part = AddressPart::Detail,
+                        "is" => match_type = MatchType::Is,
+                        "contains" => match_type = MatchType::Contains,
+                        "matches" => match_type = MatchType::Matches,
+                        "regex" => match_type = MatchType::Regex,
+                        "comparator" => {
+                            let _ = self.expect_string()?;
+                        }
+                        _ => {}
+                    }
+                }
+                let fields = self.parse_string_list()?;
+                let keys = self.parse_string_list()?;
+                Ok(Test::Envelope {
+                    part,
+                    match_type,
+                    fields,
+                    keys,
+                })
+            }
+            "string" => {
+                let mut match_type = MatchType::Is;
+                while let Some(Token::Tag(tag)) = self.peek().cloned() {
+                    self.next()?;
+                    match tag.as_str() {
+                        "is" => match_type = MatchType::Is,
+                        "contains" => match_type = MatchType::Contains,
+                        "matches" => match_type = MatchType::Matches,
+                        "regex" => match_type = MatchType::Regex,
+                        "comparator" => {
+                            let _ = self.expect_string()?;
+                        }
+                        _ => {}
+                    }
+                }
+                let sources = self.parse_string_list()?;
+                let keys = self.parse_string_list()?;
+                Ok(Test::StringTest {
+                    match_type,
+                    sources,
+                    keys,
+                })
+            }
+            "environment" => {
+                let mut match_type = MatchType::Is;
+                while let Some(Token::Tag(tag)) = self.peek().cloned() {
+                    self.next()?;
+                    match tag.as_str() {
+                        "is" => match_type = MatchType::Is,
+                        "contains" => match_type = MatchType::Contains,
+                        "matches" => match_type = MatchType::Matches,
+                        "regex" => match_type = MatchType::Regex,
+                        "comparator" => {
+                            let _ = self.expect_string()?;
+                        }
+                        _ => {}
+                    }
+                }
+                let name = self.expect_string()?;
+                let keys = self.parse_string_list()?;
+                Ok(Test::Environment {
+                    match_type,
+                    name,
                     keys,
                 })
             }

@@ -197,7 +197,7 @@ async fn handle_lmtp_session<S: MailStore>(
                 continue;
             }
             let addr = extract_angle_addr(&trimmed[8..]).to_ascii_lowercase();
-            if store.get_mailbox(&addr, "INBOX").await.is_ok() {
+            if resolve_recipient_account(&store, &addr).await.is_some() {
                 rcpt_to.push(addr);
                 write_bytes(
                     &mut writer,
@@ -298,15 +298,24 @@ async fn deliver_to_recipient<S: MailStore>(
     fts: Option<&FtsIndex>,
     vacation: &VacationTracker,
     envelope_sender: &str,
-    recipient: &str,
+    raw_recipient: &str,
     raw: Bytes,
 ) -> String {
-    let mut target_mailbox = "INBOX".to_string();
+    let Some((resolved_account, subaddress_detail)) =
+        resolve_recipient_account(store, raw_recipient).await
+    else {
+        return format!("550 5.1.1 <{raw_recipient}> User unknown\r\n");
+    };
+    let recipient = resolved_account.as_str();
+    let mut target_mailbox = subaddress_detail
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
     let mut flags = BTreeSet::from([Flag::Recent]);
 
     if let Ok(Some(script_rec)) = store.get_active_sieve_script(recipient).await {
         if let Ok(script) = parse_script(&script_rec.source) {
-            let sieve_msg = SieveMessage::from_raw(&raw);
+            let sieve_msg =
+                SieveMessage::from_raw(&raw).with_envelope(envelope_sender, raw_recipient);
             let actions = evaluate(&script, &sieve_msg);
             let mut explicit_folder = None;
             let mut discarded = false;
@@ -340,6 +349,11 @@ async fn deliver_to_recipient<S: MailStore>(
                         flags.insert(Flag::Recent);
                         for f in new_flags {
                             flags.insert(Flag::parse_imap(&f));
+                        }
+                    }
+                    SieveAction::RemoveFlags(rem_flags) => {
+                        for f in rem_flags {
+                            flags.remove(&Flag::parse_imap(&f));
                         }
                     }
                     SieveAction::Vacation(params) => {
@@ -536,6 +550,152 @@ mod tests {
         assert_eq!(hits[0].mailbox_id, ops.id);
 
         w.write_all(b"QUIT\r\n").await.unwrap();
+        handle.abort();
+    }
+}
+
+/// Splits RFC 5233 plus-addressed recipient (local+detail@domain) into (base_account, Some(detail)).
+/// If the exact address exists as an account, it takes precedence over subaddress fallback.
+async fn resolve_recipient_account<S: MailStore>(
+    store: &Arc<S>,
+    raw_recipient: &str,
+) -> Option<(String, Option<String>)> {
+    let trimmed = raw_recipient.trim().to_ascii_lowercase();
+    if store.get_mailbox(&trimmed, "INBOX").await.is_ok() {
+        return Some((trimmed, None));
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    let (user, detail) = local.split_once('+')?;
+    if user.is_empty() || domain.is_empty() {
+        return None;
+    }
+    let base = format!("{user}@{domain}");
+    if store.get_mailbox(&base, "INBOX").await.is_ok() {
+        let clean_detail = detail
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect::<String>();
+        let detail_opt = if clean_detail.is_empty() {
+            None
+        } else {
+            Some(clean_detail)
+        };
+        return Some((base, detail_opt));
+    }
+    None
+}
+
+#[cfg(test)]
+mod phase3_lmtp_tests {
+    use std::sync::Arc;
+
+    use dovecrate_store::{InMemoryMailStore, MailStore};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lmtp_plus_addressing_subaddress_delivery_and_sieve_detail() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "pw", 1024 * 1024)
+            .await
+            .unwrap();
+        store
+            .ensure_account("bob@example.com", "pw", 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Bob uses a Sieve :detail script to route bob+alerts@example.com -> "Monitoring/alerts".
+        store
+            .put_sieve_script(
+                "bob@example.com",
+                "subaddr",
+                r#"
+                    require ["fileinto", "subaddress", "envelope"];
+                    if envelope :detail :is "to" "alerts" {
+                        fileinto "Monitoring/alerts";
+                    }
+                "#,
+            )
+            .await
+            .unwrap();
+        store
+            .set_active_sieve_script("bob@example.com", Some("subaddr"))
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = LmtpServer::new(store.clone(), None, LmtpConfig::default());
+        let handle = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("220"));
+
+        for cmd in [
+            "LHLO test.local\r\n",
+            "MAIL FROM:<sender@remote.test>\r\n",
+            "RCPT TO:<alice+receipts@example.com>\r\n",
+            "RCPT TO:<bob+alerts@example.com>\r\n",
+            "DATA\r\n",
+        ] {
+            reader.get_mut().write_all(cmd.as_bytes()).await.unwrap();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line.len() >= 4 && line.as_bytes()[3] == b' ' {
+                    break;
+                }
+            }
+        }
+
+        reader
+            .get_mut()
+            .write_all(b"Subject: Plus Test\r\n\r\nHello subaddress\r\n.\r\n")
+            .await
+            .unwrap();
+        // Per-recipient LMTP responses (2 recipients)
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("250"), "alice resp: {line}");
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("250"), "bob resp: {line}");
+
+        let alice_box = store
+            .get_mailbox("alice@example.com", "receipts")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_messages("alice@example.com", alice_box.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let bob_box = store
+            .get_mailbox("bob@example.com", "Monitoring/alerts")
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_messages("bob@example.com", bob_box.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        reader.get_mut().write_all(b"QUIT\r\n").await.unwrap();
         handle.abort();
     }
 }

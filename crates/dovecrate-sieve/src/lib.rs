@@ -3,11 +3,18 @@
 
 mod ast;
 mod eval;
+mod imapsieve;
 mod managesieve;
 mod parser;
 
-pub use ast::{AddressPart, Command, MatchType, Script, SizeComparator, Test, VacationParams};
+pub use ast::{
+    AddressPart, Command, MatchType, Script, SetModifier, SizeComparator, Test, VacationParams,
+};
 pub use eval::{evaluate, SieveAction, SieveMessage, VacationTracker};
+pub use imapsieve::{
+    ImapSieveCause, ImapSieveEngine, ImapSieveEvent, ImapSieveOutcome, ImapSieveRule,
+    SpamLearnHook, SpamLearnSignal,
+};
 pub use managesieve::{ManageSieveConfig, ManageSieveServer};
 pub use parser::{parse_script, ParseError};
 
@@ -297,6 +304,200 @@ mod tests {
         assert!(line.starts_with("OK"));
 
         w.write_all(b"LOGOUT\r\n").await.unwrap();
+        handle.abort();
+    }
+}
+
+#[cfg(test)]
+mod phase3_sieve_tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use dovecrate_store::{InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    #[test]
+    fn sieve_variables_regex_subaddress_and_envelope() {
+        let src = r#"
+            require ["fileinto", "variables", "regex", "subaddress", "envelope", "imap4flags"];
+            if envelope :detail :regex "to" "^([a-z0-9_-]+)$" {
+                set :upperfirst "folder" "${1}";
+                addflag "\\Flagged";
+                fileinto "Tags/${folder}";
+                stop;
+            }
+            if header :regex "Subject" "INV-([0-9]{4})" {
+                set "invoice_id" "${1}";
+                if string :is "${invoice_id}" "2026" {
+                    fileinto "Invoices/2026";
+                }
+            }
+        "#;
+        let script = parse_script(src).unwrap();
+
+        let msg1 = SieveMessage::from_raw(b"From: a@b.com\r\nSubject: Hi\r\n\r\nBody")
+            .with_envelope("a@b.com", "alice+billing@example.com");
+        let actions1 = evaluate(&script, &msg1);
+        assert_eq!(
+            actions1,
+            vec![
+                SieveAction::AddFlags(vec!["\\Flagged".into()]),
+                SieveAction::FileInto("Tags/Billing".into()),
+            ]
+        );
+
+        let msg2 = SieveMessage::from_raw(b"From: a@b.com\r\nSubject: Payment INV-2026\r\n\r\nOk")
+            .with_envelope("a@b.com", "alice@example.com");
+        let actions2 = evaluate(&script, &msg2);
+        assert_eq!(
+            actions2,
+            vec![SieveAction::FileInto("Invoices/2026".into())]
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingLearnHook {
+        signals: Mutex<Vec<SpamLearnSignal>>,
+    }
+
+    #[async_trait]
+    impl SpamLearnHook for RecordingLearnHook {
+        async fn on_signal(&self, signal: SpamLearnSignal) {
+            if let Ok(mut g) = self.signals.lock() {
+                g.push(signal);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn imapsieve_triggers_spam_and_ham_learning_and_custom_rules() {
+        let hook = Arc::new(RecordingLearnHook::default());
+        let mut engine = ImapSieveEngine::new().with_spam_learn_hook(hook.clone());
+        engine
+            .add_rule(
+                "Junk",
+                vec![ImapSieveCause::Copy],
+                r#"
+                    require ["environment", "imap4flags"];
+                    if environment :is "imap.mailbox" "Junk" {
+                        addflag "$Junk";
+                    }
+                "#,
+            )
+            .unwrap();
+
+        let spam_ev = ImapSieveEvent {
+            account: "alice@example.com".into(),
+            cause: ImapSieveCause::Copy,
+            mailbox: "Junk".into(),
+            source_mailbox: Some("INBOX".into()),
+            changed_flags: Vec::new(),
+            raw_message: b"Subject: Buy cheap stuff\r\n\r\nSpam".to_vec(),
+        };
+        let out_spam = engine.handle_event(&spam_ev).await;
+        assert_eq!(out_spam.signals.len(), 1);
+        assert!(matches!(
+            out_spam.signals[0],
+            SpamLearnSignal::LearnSpam { .. }
+        ));
+        assert!(out_spam
+            .actions
+            .contains(&SieveAction::AddFlags(vec!["$Junk".into()])));
+
+        let ham_ev = ImapSieveEvent {
+            account: "alice@example.com".into(),
+            cause: ImapSieveCause::Copy,
+            mailbox: "INBOX".into(),
+            source_mailbox: Some("Junk".into()),
+            changed_flags: Vec::new(),
+            raw_message: b"Subject: Real invoice\r\n\r\nHam".to_vec(),
+        };
+        let out_ham = engine.handle_event(&ham_ev).await;
+        assert_eq!(out_ham.signals.len(), 1);
+        assert!(matches!(
+            out_ham.signals[0],
+            SpamLearnSignal::LearnHam { .. }
+        ));
+        assert_eq!(hook.signals.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn managesieve_renamescript_preserves_active_over_tcp() {
+        let store = Arc::new(InMemoryMailStore::new());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ManageSieveServer::new(store.clone(), ManageSieveConfig::default());
+        let handle = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            if line.starts_with("OK") {
+                break;
+            }
+        }
+
+        let auth = BASE64.encode(b"\0alice@example.com\0secret");
+        reader
+            .get_mut()
+            .write_all(format!("AUTHENTICATE \"PLAIN\" \"{auth}\"\r\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("OK"), "auth: {line}");
+
+        let body = "keep;\r\n";
+        reader
+            .get_mut()
+            .write_all(format!("PUTSCRIPT \"old\" {{{}+}}\r\n{body}\r\n", body.len()).as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("OK"), "put: {line}");
+
+        reader
+            .get_mut()
+            .write_all(b"SETACTIVE \"old\"\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("OK"), "setactive: {line}");
+
+        reader
+            .get_mut()
+            .write_all(b"RENAMESCRIPT \"old\" \"renamed\"\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("OK"), "rename: {line}");
+
+        let active = store
+            .get_active_sieve_script("alice@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.name, "renamed");
+
+        reader.get_mut().write_all(b"LOGOUT\r\n").await.unwrap();
         handle.abort();
     }
 }

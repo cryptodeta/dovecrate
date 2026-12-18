@@ -531,6 +531,44 @@ async fn handle_session<S: MailStore>(
                     }
                 }
             }
+            "RENAMESCRIPT" => {
+                let Some(account) = &authed_account else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Not authenticated\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                let args = split_two_quoted_args(rest);
+                let Some((old_name, new_name)) = args else {
+                    write_line(
+                        reader.get_mut(),
+                        b"NO \"Invalid RENAMESCRIPT syntax\"\r\n",
+                        config.io_timeout,
+                    )
+                    .await?;
+                    continue;
+                };
+                match store
+                    .rename_sieve_script(account, &old_name, &new_name)
+                    .await
+                {
+                    Ok(()) => {
+                        write_line(
+                            reader.get_mut(),
+                            b"OK \"RENAMESCRIPT completed\"\r\n",
+                            config.io_timeout,
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        let msg = format!("NO \"{e}\"\r\n");
+                        write_line(reader.get_mut(), msg.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
             "DELETESCRIPT" => {
                 let Some(account) = &authed_account else {
                     write_line(
@@ -608,6 +646,48 @@ fn parse_literal_len(s: &str) -> Option<usize> {
         let inner = &s[1..s.len() - 1];
         let digits = inner.trim_end_matches('+');
         digits.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+fn split_two_quoted_args(input: &str) -> Option<(String, String)> {
+    let mut parts = Vec::new();
+    let mut chars = input.trim().chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        val.push(esc);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    val.push(c);
+                }
+            }
+            parts.push(val);
+        } else {
+            let mut val = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                val.push(c);
+                chars.next();
+            }
+            parts.push(val);
+        }
+    }
+    if parts.len() == 2 {
+        Some((parts[0].clone(), parts[1].clone()))
     } else {
         None
     }

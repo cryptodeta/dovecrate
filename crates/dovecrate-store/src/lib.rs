@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Core mailbox, message, UID/MODSEQ, quota, MIME parser, event bus, TLS, and blob/PostgreSQL storage engine for dovecrate.
+//! Core mailbox, message, UID/MODSEQ, ACL, QRESYNC, quota, MIME parser, event bus, TLS, and blob/PostgreSQL storage engine for dovecrate.
 
+mod acl;
 mod blob;
 mod error;
 mod events;
@@ -12,6 +13,7 @@ mod store;
 mod tls;
 mod types;
 
+pub use acl::{AclEntry, AclRight, AclRights, ALL_STANDARD_RIGHTS};
 pub use blob::{
     sha256_hex, BlobStore, CompressionMode, FsBlobStore, InMemoryBlobStore, MemoryBlobStore,
 };
@@ -30,7 +32,7 @@ pub use tls::{
     load_tls_server_config_from_pem,
 };
 pub use types::{
-    AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId,
-    MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse,
-    StoredMessage,
+    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
+    MailboxStatus, MessageId, MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery,
+    SieveScriptRecord, SpecialUse, StoredMessage, VanishedRecord,
 };

@@ -225,3 +225,19 @@ pub struct SieveScriptRecord {
     pub active: bool,
     pub updated_at: DateTime<Utc>,
 }
+
+/// Result of a CONDSTORE UNCHANGEDSINCE flag update (RFC 7162 section 3.1.3).
+#[derive(Debug, Clone, Default)]
+pub struct ConditionalStoreResult {
+    /// Messages whose flags were updated because their MODSEQ was <= unchanged_since.
+    pub updated: Vec<MessageMeta>,
+    /// UIDs whose MODSEQ exceeded unchanged_since and were therefore NOT modified.
+    pub modified_uids: Vec<u32>,
+}
+
+/// Record of an expunged message UID and the MODSEQ at which it vanished (RFC 7162 QRESYNC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VanishedRecord {
+    pub uid: u32,
+    pub modseq: u64,
+}

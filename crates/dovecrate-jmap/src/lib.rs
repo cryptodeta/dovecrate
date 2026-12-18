@@ -9,10 +9,15 @@
 //!   and EmailSubmission/set.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
+use async_trait::async_trait;
+
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,10 +27,13 @@ use bytes::Bytes;
 use chrono::Utc;
 use dovecrate_fts::{FtsIndex, FtsQuery};
 use dovecrate_store::{
-    AppendRequest, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, ParsedMime,
+    AppendRequest, BlobStore, Flag, FlagOperation, FlagUpdate, MailStore, MailboxId,
+    MemoryBlobStore, MessageMeta, ParsedMime, StoreEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -34,12 +42,51 @@ pub const CAP_CORE: &str = "urn:ietf:params:jmap:core";
 pub const CAP_MAIL: &str = "urn:ietf:params:jmap:mail";
 pub const CAP_SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
+/// Outbound message payload handed to a SubmissionTransport by EmailSubmission/set.
+#[derive(Debug, Clone)]
+pub struct SubmissionRequest {
+    pub account: String,
+    pub email_id: Uuid,
+    pub from: String,
+    pub rcpt_to: Vec<String>,
+    pub raw_message: Bytes,
+}
+
+/// Async outbound mail transport invoked by JMAP EmailSubmission/set (e.g. wired to mxwire).
+#[async_trait]
+pub trait SubmissionTransport: Send + Sync + std::fmt::Debug {
+    /// Sends the outbound RFC 5322 message and returns a transport queue/message ID.
+    async fn send(&self, req: SubmissionRequest) -> Result<String, String>;
+}
+
 /// Shared application state for the JMAP axum router.
 #[derive(Debug)]
 pub struct JmapState<S: MailStore> {
     pub store: Arc<S>,
     pub fts: Option<Arc<FtsIndex>>,
     pub base_url: String,
+    pub blobs: Arc<MemoryBlobStore>,
+    pub submission_transport: Option<Arc<dyn SubmissionTransport>>,
+}
+
+impl<S: MailStore> JmapState<S> {
+    /// Creates a new JMAP state with an in-memory blob upload store.
+    pub fn new(store: Arc<S>, fts: Option<Arc<FtsIndex>>, base_url: impl Into<String>) -> Self {
+        Self {
+            store,
+            fts,
+            base_url: base_url.into(),
+            blobs: Arc::new(MemoryBlobStore::new()),
+            submission_transport: None,
+        }
+    }
+
+    /// Attaches an outbound SubmissionTransport for EmailSubmission/set.
+    #[must_use]
+    pub fn with_submission_transport(mut self, transport: Arc<dyn SubmissionTransport>) -> Self {
+        self.submission_transport = Some(transport);
+        self
+    }
 }
 
 impl<S: MailStore> Clone for JmapState<S> {
@@ -48,15 +95,25 @@ impl<S: MailStore> Clone for JmapState<S> {
             store: Arc::clone(&self.store),
             fts: self.fts.clone(),
             base_url: self.base_url.clone(),
+            blobs: Arc::clone(&self.blobs),
+            submission_transport: self.submission_transport.clone(),
         }
     }
 }
 
-/// Builds an axum Router exposing /.well-known/jmap and /jmap.
+/// Builds an axum Router exposing /.well-known/jmap, /jmap, blob upload/download, and EventSource push.
 pub fn router<S: MailStore + 'static>(state: JmapState<S>) -> Router {
     Router::new()
         .route("/.well-known/jmap", get(get_session::<S>))
         .route("/jmap", post(post_jmap::<S>))
+        .route("/jmap/upload/:account_id", post(upload_blob::<S>))
+        .route("/jmap/upload/:account_id/", post(upload_blob::<S>))
+        .route(
+            "/jmap/download/:account_id/:blob_id/:name",
+            get(download_blob::<S>),
+        )
+        .route("/jmap/events", get(event_source::<S>))
+        .route("/jmap/events/", get(event_source::<S>))
         .with_state(state)
 }
 
@@ -213,13 +270,39 @@ async fn post_jmap<S: MailStore>(
                 "Email/changes".to_string(),
                 handle_email_changes(&*state.store, &account, &args).await,
             ),
+            "Email/queryChanges" => (
+                "Email/queryChanges".to_string(),
+                handle_email_query_changes(&*state.store, state.fts.as_deref(), &account, &args)
+                    .await,
+            ),
+            "Email/import" => (
+                "Email/import".to_string(),
+                handle_email_import(
+                    &*state.store,
+                    state.fts.as_deref(),
+                    &*state.blobs,
+                    &account,
+                    &args,
+                )
+                .await,
+            ),
+            "Identity/get" => (
+                "Identity/get".to_string(),
+                handle_identity_get(&*state.store, &account, &args).await,
+            ),
             "Thread/get" => (
                 "Thread/get".to_string(),
                 handle_thread_get(&*state.store, &account, &args).await,
             ),
             "EmailSubmission/set" => (
                 "EmailSubmission/set".to_string(),
-                handle_email_submission_set(&*state.store, &account, &args).await,
+                handle_email_submission_set(
+                    &*state.store,
+                    state.submission_transport.as_deref(),
+                    &account,
+                    &args,
+                )
+                .await,
             ),
             other => (
                 "error".to_string(),
@@ -266,7 +349,7 @@ fn resolve_back_references(args: Value, prev: &[(String, Value, String)]) -> Val
                 }
             }
         }
-        resolved.insert(k, v);
+        resolved.insert(k, resolve_back_references(v, prev));
     }
     Value::Object(resolved)
 }
@@ -957,6 +1040,7 @@ async fn handle_thread_get<S: MailStore>(store: &S, account: &str, args: &Value)
 
 async fn handle_email_submission_set<S: MailStore>(
     store: &S,
+    transport: Option<&dyn SubmissionTransport>,
     account: &str,
     args: &Value,
 ) -> Value {
@@ -977,12 +1061,57 @@ async fn handle_email_submission_set<S: MailStore>(
                 not_created.insert(client_id.clone(), json!({"type": "invalidEmail"}));
                 continue;
             };
-            if store.get_message_by_id(account, email_id).await.is_err() {
+            let Ok(stored) = store.get_message_by_id(account, email_id).await else {
                 not_created.insert(client_id.clone(), json!({"type": "invalidEmail"}));
                 continue;
+            };
+
+            let mail_from = spec
+                .pointer("/envelope/mailFrom/email")
+                .and_then(Value::as_str)
+                .map_or_else(|| account.to_string(), ToString::to_string);
+            let mut rcpt_to: Vec<String> = spec
+                .pointer("/envelope/rcptTo")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            v.get("email")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if rcpt_to.is_empty() {
+                rcpt_to.clone_from(&stored.meta.headers.to);
             }
-            let submission_id = Uuid::new_v4().to_string();
-            info!(%account, %email_id, %submission_id, "JMAP EmailSubmission accepted");
+
+            let submission_id = if let Some(tx) = transport {
+                match tx
+                    .send(SubmissionRequest {
+                        account: account.to_string(),
+                        email_id,
+                        from: mail_from,
+                        rcpt_to,
+                        raw_message: stored.body.clone(),
+                    })
+                    .await
+                {
+                    Ok(queue_id) => queue_id,
+                    Err(err) => {
+                        not_created.insert(
+                            client_id.clone(),
+                            json!({"type": "cannotSend", "description": err}),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                Uuid::new_v4().to_string()
+            };
+
+            info!(%account, %email_id, %submission_id, "JMAP EmailSubmission dispatched");
             created.insert(
                 client_id.clone(),
                 json!({
@@ -1159,11 +1288,11 @@ mod tests {
         fts.index_raw_message("alice@example.com", meta.mailbox_id, meta.uid, &raw)
             .unwrap();
 
-        let app = router(JmapState {
-            store: Arc::clone(&store),
-            fts: Some(Arc::clone(&fts)),
-            base_url: "https://mail.example.com".into(),
-        });
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            "https://mail.example.com",
+        ));
 
         let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
 
@@ -1257,11 +1386,11 @@ mod tests {
             .await
             .unwrap();
 
-        let app = router(JmapState {
-            store: Arc::clone(&store),
-            fts: None,
-            base_url: "https://mail.example.com".into(),
-        });
+        let app = router(JmapState::new(
+            Arc::clone(&store),
+            None,
+            "https://mail.example.com",
+        ));
         let auth = format!("Basic {}", BASE64.encode("alice@example.com:secret"));
 
         // Create mailbox + create email + query changes
@@ -1362,6 +1491,559 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+}
+
+async fn upload_blob<S: MailStore>(
+    State(state): State<JmapState<S>>,
+    Path(account_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
+            Json(json!({"detail": "Authentication required"})),
+        )
+            .into_response();
+    };
+    if !account.eq_ignore_ascii_case(&account_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Account mismatch"})),
+        )
+            .into_response();
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let size = body.len();
+    match state.blobs.put(body).await {
+        Ok(blob_id) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "accountId": account,
+                "blobId": blob_id,
+                "type": content_type,
+                "size": size
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"detail": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn download_blob<S: MailStore>(
+    State(state): State<JmapState<S>>,
+    Path((account_id, blob_id, name)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
+            Json(json!({"detail": "Authentication required"})),
+        )
+            .into_response();
+    };
+    if !account.eq_ignore_ascii_case(&account_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "Account mismatch"})),
+        )
+            .into_response();
+    }
+    let bytes = if let Ok(data) = state.blobs.get(&blob_id).await {
+        data
+    } else if let Ok(uuid) = Uuid::parse_str(&blob_id) {
+        match state.store.get_message_by_id(&account, uuid).await {
+            Ok(msg) => msg.body,
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"detail": "Blob not found"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Blob not found"})),
+        )
+            .into_response();
+    };
+
+    let disp = format!("attachment; filename=\"{name}\"");
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// RFC 8620 section 7.3 EventSource Push endpoint streaming live StateChange SSE events.
+async fn event_source<S: MailStore + 'static>(
+    State(state): State<JmapState<S>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(account) = authenticate_basic(&*state.store, &headers).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"dovecrate JMAP\"")],
+            Json(json!({"detail": "Authentication required"})),
+        )
+            .into_response();
+    };
+
+    let rx = state.store.subscribe();
+    let account_filter = account.clone();
+    let stream = BroadcastStream::new(rx).filter_map(move |ev| {
+        let Ok(store_ev) = ev else {
+            return None;
+        };
+        let (ev_account, changed_types, modseq) = match store_ev {
+            StoreEvent::MessageAppended {
+                account, modseq, ..
+            } => (
+                account,
+                json!({"Email": modseq.to_string(), "Mailbox": modseq.to_string()}),
+                modseq,
+            ),
+            StoreEvent::FlagsChanged {
+                account,
+                highest_modseq,
+                ..
+            } => (
+                account,
+                json!({"Email": highest_modseq.to_string()}),
+                highest_modseq,
+            ),
+            StoreEvent::MessagesExpunged {
+                account,
+                highest_modseq,
+                ..
+            } => (
+                account,
+                json!({"Email": highest_modseq.to_string(), "Mailbox": highest_modseq.to_string()}),
+                highest_modseq,
+            ),
+            StoreEvent::MailboxChanged { account, .. } => (account, json!({"Mailbox": "1"}), 1u64),
+        };
+        if !ev_account.eq_ignore_ascii_case(&account_filter) {
+            return None;
+        }
+        let payload = json!({
+            "@type": "StateChange",
+            "changed": {
+                account_filter.clone(): changed_types
+            }
+        });
+        let event = Event::default()
+            .event("state")
+            .id(modseq.to_string())
+            .data(payload.to_string());
+        Some(Ok::<Event, Infallible>(event))
+    });
+
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn handle_identity_get<S: MailStore>(store: &S, account: &str, args: &Value) -> Value {
+    let state = compute_account_state(store, account).await.to_string();
+    let display_name = account.split('@').next().unwrap_or(account);
+    let identity = json!({
+        "id": format!("id-{account}"),
+        "name": display_name,
+        "email": account,
+        "replyTo": null,
+        "bcc": null,
+        "textSignature": "",
+        "htmlSignature": "",
+        "mayDelete": false
+    });
+    let list = if let Some(ids) = args.get("ids").and_then(Value::as_array) {
+        let wanted: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
+        if wanted.contains(&format!("id-{account}").as_str()) {
+            vec![identity]
+        } else {
+            Vec::new()
+        }
+    } else {
+        vec![identity]
+    };
+    json!({
+        "accountId": account,
+        "state": state,
+        "list": list,
+        "notFound": []
+    })
+}
+
+async fn handle_email_query_changes<S: MailStore>(
+    store: &S,
+    fts: Option<&FtsIndex>,
+    account: &str,
+    args: &Value,
+) -> Value {
+    let since_state = args
+        .get("sinceQueryState")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let query_res = handle_email_query(store, fts, account, args).await;
+    let new_state = query_res
+        .get("queryState")
+        .and_then(Value::as_str)
+        .unwrap_or("1")
+        .to_string();
+    let all_ids: Vec<String> = query_res
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut added = Vec::new();
+    for (idx, id_str) in all_ids.iter().enumerate() {
+        if let Ok(uuid) = Uuid::parse_str(id_str) {
+            if let Ok(msg) = store.get_message_by_id(account, uuid).await {
+                if msg.meta.modseq > since_state {
+                    added.push(json!({ "id": id_str, "index": idx }));
+                }
+            }
+        }
+    }
+
+    json!({
+        "accountId": account,
+        "oldQueryState": since_state.to_string(),
+        "newQueryState": new_state,
+        "total": all_ids.len(),
+        "removed": [],
+        "added": added
+    })
+}
+
+async fn handle_email_import<S: MailStore>(
+    store: &S,
+    fts: Option<&FtsIndex>,
+    blobs: &MemoryBlobStore,
+    account: &str,
+    args: &Value,
+) -> Value {
+    let old_state = compute_account_state(store, account).await.to_string();
+    let mut created = Map::new();
+    let mut not_created = Map::new();
+
+    if let Some(emails) = args.get("emails").and_then(Value::as_object) {
+        for (client_id, spec) in emails {
+            let Some(blob_id) = spec.get("blobId").and_then(Value::as_str) else {
+                not_created.insert(
+                    client_id.clone(),
+                    json!({"type": "invalidProperties", "description": "missing blobId"}),
+                );
+                continue;
+            };
+            let Ok(raw) = blobs.get(blob_id).await else {
+                not_created.insert(client_id.clone(), json!({"type": "blobNotFound"}));
+                continue;
+            };
+
+            let target_mb_name =
+                if let Some(mb_ids) = spec.get("mailboxIds").and_then(Value::as_object) {
+                    let mut found = None;
+                    for (id_str, enabled) in mb_ids {
+                        if enabled.as_bool().unwrap_or(false) {
+                            if let Ok(uuid) = Uuid::parse_str(id_str) {
+                                if let Ok(mb) = store.get_mailbox_by_id(account, uuid).await {
+                                    found = Some(mb.name);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found.unwrap_or_else(|| "INBOX".to_string())
+                } else {
+                    "INBOX".to_string()
+                };
+
+            let mut flags = BTreeSet::new();
+            if let Some(kw) = spec.get("keywords").and_then(Value::as_object) {
+                for (k, v) in kw {
+                    if v.as_bool().unwrap_or(false) {
+                        flags.insert(match k.as_str() {
+                            "$seen" => Flag::Seen,
+                            "$answered" => Flag::Answered,
+                            "$flagged" => Flag::Flagged,
+                            "$deleted" => Flag::Deleted,
+                            "$draft" => Flag::Draft,
+                            other => Flag::Custom(other.to_string()),
+                        });
+                    }
+                }
+            }
+
+            match store
+                .append_message(AppendRequest {
+                    account: account.to_string(),
+                    mailbox: target_mb_name,
+                    raw: raw.clone(),
+                    flags,
+                    internal_date: None,
+                })
+                .await
+            {
+                Ok(meta) => {
+                    if let Some(index) = fts {
+                        let _ = index.index_raw_message(account, meta.mailbox_id, meta.uid, &raw);
+                    }
+                    created.insert(
+                        client_id.clone(),
+                        json!({
+                            "id": meta.id.to_string(),
+                            "blobId": meta.id.to_string(),
+                            "threadId": format!("T-{}", meta.id),
+                            "size": meta.size
+                        }),
+                    );
+                }
+                Err(e) => {
+                    not_created.insert(
+                        client_id.clone(),
+                        json!({"type": "serverFail", "description": e.to_string()}),
+                    );
+                }
+            }
+        }
+    }
+
+    let new_state = compute_account_state(store, account).await.to_string();
+    json!({
+        "accountId": account,
+        "oldState": old_state,
+        "newState": new_state,
+        "created": created,
+        "notCreated": not_created
+    })
+}
+
+#[cfg(test)]
+mod phase3_jmap_tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use dovecrate_fts::FtsIndex;
+    use dovecrate_store::{InMemoryMailStore, MailStore, DEFAULT_QUOTA_BYTES};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RecordingTransport {
+        sent: Mutex<Vec<SubmissionRequest>>,
+    }
+
+    #[async_trait]
+    impl SubmissionTransport for RecordingTransport {
+        async fn send(&self, req: SubmissionRequest) -> Result<String, String> {
+            let id = format!("queued-{}", req.email_id);
+            if let Ok(mut g) = self.sent.lock() {
+                g.push(req);
+            }
+            Ok(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn jmap_upload_import_download_identity_querychanges_submission_and_sse_push() {
+        let store = Arc::new(InMemoryMailStore::new());
+        let fts = Arc::new(FtsIndex::open_in_ram().unwrap());
+        store
+            .ensure_account("alice@example.com", "secret", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        let inbox = store
+            .get_mailbox("alice@example.com", "INBOX")
+            .await
+            .unwrap();
+
+        let transport = Arc::new(RecordingTransport::default());
+        let app = router(
+            JmapState::new(store.clone(), Some(fts.clone()), "https://mail.example.com")
+                .with_submission_transport(transport.clone()),
+        );
+        let auth = format!("Basic {}", BASE64.encode(b"alice@example.com:secret"));
+
+        let raw_eml = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Imported via Blob\r\n\r\nHello JMAP!";
+        let upload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap/upload/alice@example.com/")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "message/rfc822")
+                    .body(Body::from(raw_eml.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::CREATED);
+        let upload_bytes = axum::body::to_bytes(upload_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let upload_json: Value = serde_json::from_slice(&upload_bytes).unwrap();
+        let blob_id = upload_json["blobId"].as_str().unwrap().to_string();
+
+        let batch_req = json!({
+            "using": [CAP_CORE, CAP_MAIL, CAP_SUBMISSION],
+            "methodCalls": [
+                ["Identity/get", { "accountId": "alice@example.com" }, "c0"],
+                ["Email/import", {
+                    "accountId": "alice@example.com",
+                    "emails": {
+                        "imp1": {
+                            "blobId": blob_id,
+                            "mailboxIds": { inbox.id.to_string(): true },
+                            "keywords": { "$seen": true }
+                        }
+                    }
+                }, "c1"],
+                ["Email/queryChanges", {
+                    "accountId": "alice@example.com",
+                    "sinceQueryState": "0"
+                }, "c2"],
+                ["EmailSubmission/set", {
+                    "accountId": "alice@example.com",
+                    "create": {
+                        "sub1": {
+                            "#emailId": {
+                                "resultOf": "c1",
+                                "name": "Email/import",
+                                "path": "/created/imp1/id"
+                            }
+                        }
+                    }
+                }, "c3"]
+            ]
+        });
+
+        let api_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/jmap")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(batch_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_resp.status(), StatusCode::OK);
+        let api_bytes = axum::body::to_bytes(api_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let api_json: Value = serde_json::from_slice(&api_bytes).unwrap();
+        let resps = api_json["methodResponses"].as_array().unwrap();
+        assert_eq!(resps[0][1]["list"][0]["email"], "alice@example.com");
+        let imported_id = resps[1][1]["created"]["imp1"]["id"].as_str().unwrap();
+        assert_eq!(resps[2][1]["added"].as_array().unwrap().len(), 1);
+        assert!(resps[3][1]["created"]["sub1"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("queued-"));
+        assert_eq!(transport.sent.lock().unwrap().len(), 1);
+
+        let dl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/jmap/download/alice@example.com/{imported_id}/msg.eml"
+                    ))
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        let dl_bytes = axum::body::to_bytes(dl_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes.as_ref(), raw_eml);
+
+        let sse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/jmap/events/")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+
+        let store_clone = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = store_clone
+                .append_message(AppendRequest {
+                    account: "alice@example.com".into(),
+                    mailbox: "INBOX".into(),
+                    raw: Bytes::from_static(b"Subject: Live Push\r\n\r\nPing"),
+                    flags: BTreeSet::new(),
+                    internal_date: None,
+                })
+                .await;
+        });
+
+        let mut body_stream = sse_resp.into_body().into_data_stream();
+        let chunk = tokio::time::timeout(Duration::from_secs(2), body_stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(
+            text.contains("event: state") && text.contains("StateChange"),
+            "sse: {text}"
         );
     }
 }

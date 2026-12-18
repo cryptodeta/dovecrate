@@ -7,14 +7,16 @@ use chrono::Utc;
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
+use crate::acl::{AclEntry, AclRight, AclRights};
 use crate::blob::{BlobStore, MemoryBlobStore};
 use crate::error::{StoreError, StoreResult};
 use crate::events::{EventBus, StoreEvent};
 use crate::headers::{extract_body_text, parse_headers};
 use crate::store::MailStore;
 use crate::types::{
-    AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId,
-    MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
+    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
+    MailboxStatus, MessageId, MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse,
+    StoredMessage,
 };
 
 /// Default mailbox quota: 1 GiB.
@@ -29,6 +31,8 @@ struct AccountState {
     mailboxes: HashMap<MailboxId, Mailbox>,
     mailbox_by_name: HashMap<String, MailboxId>,
     messages: HashMap<MailboxId, BTreeMap<u32, MessageMeta>>,
+    vanished: HashMap<MailboxId, BTreeMap<u32, u64>>,
+    acls: HashMap<MailboxId, BTreeMap<String, AclRights>>,
     sieve_scripts: BTreeMap<String, SieveScriptRecord>,
 }
 
@@ -42,6 +46,8 @@ impl AccountState {
             mailboxes: HashMap::new(),
             mailbox_by_name: HashMap::new(),
             messages: HashMap::new(),
+            vanished: HashMap::new(),
+            acls: HashMap::new(),
             sieve_scripts: BTreeMap::new(),
         };
 
@@ -723,6 +729,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             let src_modseq = if let Some(src_mb) = acc.mailboxes.get_mut(&src_mailbox_id) {
                 if !removed_uids.is_empty() {
                     src_mb.highest_modseq += 1;
+                    let v = acc.vanished.entry(src_mailbox_id).or_default();
+                    for &uid in &removed_uids {
+                        v.insert(uid, src_mb.highest_modseq);
+                    }
                 }
                 src_mb.highest_modseq
             } else {
@@ -808,6 +818,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             let highest_modseq = if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
                 if !to_remove.is_empty() {
                     mb.highest_modseq += 1;
+                    let v = acc.vanished.entry(mailbox_id).or_default();
+                    for &uid in &to_remove {
+                        v.insert(uid, mb.highest_modseq);
+                    }
                 }
                 mb.highest_modseq
             } else {
@@ -864,6 +878,10 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             let highest_modseq = if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
                 if !removed.is_empty() {
                     mb.highest_modseq += 1;
+                    let v = acc.vanished.entry(mailbox_id).or_default();
+                    for &uid in &removed {
+                        v.insert(uid, mb.highest_modseq);
+                    }
                 }
                 mb.highest_modseq
             } else {
@@ -1053,6 +1071,271 @@ impl<B: BlobStore + 'static> MailStore for InMemoryMailStore<B> {
             .ok_or_else(|| StoreError::ScriptNotFound(name.to_string()))?;
         Ok(())
     }
+
+    async fn rename_sieve_script(
+        &self,
+        account: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> StoreResult<()> {
+        let key = normalize_account(account);
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or(StoreError::AccountNotFound(key))?;
+        if old_name == new_name {
+            if acc.sieve_scripts.contains_key(old_name) {
+                return Ok(());
+            }
+            return Err(StoreError::ScriptNotFound(old_name.to_string()));
+        }
+        if acc.sieve_scripts.contains_key(new_name) {
+            return Err(StoreError::ScriptAlreadyExists(new_name.to_string()));
+        }
+        let mut rec = acc
+            .sieve_scripts
+            .remove(old_name)
+            .ok_or_else(|| StoreError::ScriptNotFound(old_name.to_string()))?;
+        rec.name = new_name.to_string();
+        rec.updated_at = Utc::now();
+        acc.sieve_scripts.insert(new_name.to_string(), rec);
+        Ok(())
+    }
+
+    async fn update_flags_unchangedsince(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        uids: &[u32],
+        update: FlagUpdate,
+        unchanged_since: u64,
+    ) -> StoreResult<ConditionalStoreResult> {
+        let key = normalize_account(account);
+        let (result, changed_uids, highest_modseq) = {
+            let mut guard = self.accounts.write().await;
+            let acc = guard
+                .get_mut(&key)
+                .ok_or_else(|| StoreError::AccountNotFound(key.clone()))?;
+
+            if !acc.mailboxes.contains_key(&mailbox_id) {
+                return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+            }
+
+            let mut updated = Vec::new();
+            let mut modified_uids = Vec::new();
+            let mut changed_uids = Vec::new();
+
+            let next_modseq = acc.mailboxes[&mailbox_id].highest_modseq + 1;
+            let mut any_changed = false;
+
+            {
+                let msgs = acc
+                    .messages
+                    .get_mut(&mailbox_id)
+                    .ok_or_else(|| StoreError::MailboxNotFound(mailbox_id.to_string()))?;
+
+                for &uid in uids {
+                    if let Some(msg) = msgs.get_mut(&uid) {
+                        if msg.modseq > unchanged_since {
+                            modified_uids.push(uid);
+                            continue;
+                        }
+                        match update.operation {
+                            FlagOperation::Set => msg.flags.clone_from(&update.flags),
+                            FlagOperation::Add => {
+                                for flag in &update.flags {
+                                    msg.flags.insert(flag.clone());
+                                }
+                            }
+                            FlagOperation::Remove => {
+                                for flag in &update.flags {
+                                    msg.flags.remove(flag);
+                                }
+                            }
+                        }
+                        msg.modseq = next_modseq;
+                        any_changed = true;
+                        changed_uids.push(uid);
+                        updated.push(msg.clone());
+                    }
+                }
+            }
+
+            if any_changed {
+                if let Some(mb) = acc.mailboxes.get_mut(&mailbox_id) {
+                    mb.highest_modseq = next_modseq;
+                }
+            }
+            let highest_modseq = acc.mailboxes[&mailbox_id].highest_modseq;
+            (
+                ConditionalStoreResult {
+                    updated,
+                    modified_uids,
+                },
+                changed_uids,
+                highest_modseq,
+            )
+        };
+
+        if !changed_uids.is_empty() {
+            self.events.publish(StoreEvent::FlagsChanged {
+                account: key,
+                mailbox_id,
+                uids: changed_uids,
+                highest_modseq,
+            });
+        }
+
+        Ok(result)
+    }
+
+    async fn list_vanished_since(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        since_modseq: u64,
+    ) -> StoreResult<Vec<u32>> {
+        let key = normalize_account(account);
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
+        if !acc.mailboxes.contains_key(&mailbox_id) {
+            return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+        }
+        let mut uids: Vec<u32> = acc
+            .vanished
+            .get(&mailbox_id)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, &ms)| ms > since_modseq)
+                    .map(|(&uid, _)| uid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    async fn get_acl(&self, owner: &str, mailbox_id: MailboxId) -> StoreResult<Vec<AclEntry>> {
+        let key = normalize_account(owner);
+        let guard = self.accounts.read().await;
+        let acc = guard.get(&key).ok_or(StoreError::AccountNotFound(key))?;
+        if !acc.mailboxes.contains_key(&mailbox_id) {
+            return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+        }
+        let mut entries = vec![AclEntry {
+            identifier: normalize_account(owner),
+            rights: AclRights::all(),
+        }];
+        if let Some(map) = acc.acls.get(&mailbox_id) {
+            for (ident, rights) in map {
+                if ident != &normalize_account(owner) {
+                    entries.push(AclEntry {
+                        identifier: ident.clone(),
+                        rights: rights.clone(),
+                    });
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn set_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+        rights_spec: &str,
+    ) -> StoreResult<AclRights> {
+        let key = normalize_account(owner);
+        let ident = normalize_account(identifier);
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or(StoreError::AccountNotFound(key))?;
+        if !acc.mailboxes.contains_key(&mailbox_id) {
+            return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+        }
+        let map = acc.acls.entry(mailbox_id).or_default();
+        let current = map.get(&ident).cloned().unwrap_or_else(AclRights::empty);
+        let next = current.apply_modifier(rights_spec)?;
+        if next.is_empty() {
+            map.remove(&ident);
+        } else {
+            map.insert(ident, next.clone());
+        }
+        Ok(next)
+    }
+
+    async fn delete_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+    ) -> StoreResult<()> {
+        let key = normalize_account(owner);
+        let ident = normalize_account(identifier);
+        let mut guard = self.accounts.write().await;
+        let acc = guard
+            .get_mut(&key)
+            .ok_or(StoreError::AccountNotFound(key))?;
+        if !acc.mailboxes.contains_key(&mailbox_id) {
+            return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+        }
+        if let Some(map) = acc.acls.get_mut(&mailbox_id) {
+            map.remove(&ident);
+        }
+        Ok(())
+    }
+
+    async fn my_rights(&self, requester: &str, mailbox_id: MailboxId) -> StoreResult<AclRights> {
+        let req = normalize_account(requester);
+        let guard = self.accounts.read().await;
+        for (owner, acc) in guard.iter() {
+            if acc.mailboxes.contains_key(&mailbox_id) {
+                if owner == &req {
+                    return Ok(AclRights::all());
+                }
+                let mut effective = AclRights::empty();
+                if let Some(map) = acc.acls.get(&mailbox_id) {
+                    if let Some(r) = map.get("anyone") {
+                        effective = effective.union(r);
+                    }
+                    if let Some(r) = map.get(&req) {
+                        effective = effective.union(r);
+                    }
+                }
+                return Ok(effective);
+            }
+        }
+        Err(StoreError::MailboxNotFound(mailbox_id.to_string()))
+    }
+
+    async fn list_shared_mailboxes(&self, requester: &str) -> StoreResult<Vec<Mailbox>> {
+        let req = normalize_account(requester);
+        let guard = self.accounts.read().await;
+        let mut shared = Vec::new();
+        for (owner, acc) in guard.iter() {
+            if owner == &req {
+                continue;
+            }
+            for (mb_id, mb) in &acc.mailboxes {
+                let mut effective = AclRights::empty();
+                if let Some(map) = acc.acls.get(mb_id) {
+                    if let Some(r) = map.get("anyone") {
+                        effective = effective.union(r);
+                    }
+                    if let Some(r) = map.get(&req) {
+                        effective = effective.union(r);
+                    }
+                }
+                if effective.contains(AclRight::Lookup) {
+                    shared.push(mb.clone());
+                }
+            }
+        }
+        shared.sort_by(|a, b| a.account.cmp(&b.account).then_with(|| a.name.cmp(&b.name)));
+        Ok(shared)
+    }
 }
 
 #[cfg(test)]
@@ -1240,5 +1523,161 @@ Subject: Compression test
 
         let part1 = extract_mime_part(raw.as_bytes(), "1").unwrap();
         assert!(String::from_utf8_lossy(&part1).contains("Hello Alice"));
+    }
+}
+
+#[cfg(test)]
+mod phase3_store_tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn condstore_unchangedsince_qresync_vanished_and_acl_enforcement() {
+        let store = InMemoryMailStore::new();
+        store
+            .ensure_account("alice@example.com", "pw", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+        store
+            .ensure_account("bob@example.com", "pw", DEFAULT_QUOTA_BYTES)
+            .await
+            .unwrap();
+
+        let inbox = store
+            .get_mailbox("alice@example.com", "INBOX")
+            .await
+            .unwrap();
+        let m1 = store
+            .append_message(AppendRequest {
+                account: "alice@example.com".into(),
+                mailbox: "INBOX".into(),
+                raw: Bytes::from_static(b"Subject: One\r\n\r\nBody 1"),
+                flags: BTreeSet::new(),
+                internal_date: None,
+            })
+            .await
+            .unwrap();
+        let m2 = store
+            .append_message(AppendRequest {
+                account: "alice@example.com".into(),
+                mailbox: "INBOX".into(),
+                raw: Bytes::from_static(b"Subject: Two\r\n\r\nBody 2"),
+                flags: BTreeSet::new(),
+                internal_date: None,
+            })
+            .await
+            .unwrap();
+
+        // UNCHANGEDSINCE: m1 has modseq 2, m2 has modseq 3.
+        let res = store
+            .update_flags_unchangedsince(
+                "alice@example.com",
+                inbox.id,
+                &[m1.uid, m2.uid],
+                FlagUpdate {
+                    operation: FlagOperation::Add,
+                    flags: BTreeSet::from([Flag::Seen]),
+                },
+                m1.modseq,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.updated.len(), 1);
+        assert_eq!(res.updated[0].uid, m1.uid);
+        assert_eq!(res.modified_uids, vec![m2.uid]);
+
+        // Expunge m1 and verify QRESYNC vanished log.
+        let pre_expunge_modseq = store
+            .mailbox_status("alice@example.com", inbox.id)
+            .await
+            .unwrap()
+            .highest_modseq;
+        store
+            .update_flags(
+                "alice@example.com",
+                inbox.id,
+                &[m1.uid],
+                FlagUpdate {
+                    operation: FlagOperation::Add,
+                    flags: BTreeSet::from([Flag::Deleted]),
+                },
+            )
+            .await
+            .unwrap();
+        let expunged = store.expunge("alice@example.com", inbox.id).await.unwrap();
+        assert_eq!(expunged, vec![m1.uid]);
+        let vanished = store
+            .list_vanished_since("alice@example.com", inbox.id, pre_expunge_modseq)
+            .await
+            .unwrap();
+        assert_eq!(vanished, vec![m1.uid]);
+
+        // Shared folder ACLs (RFC 4314).
+        let shared_box = store
+            .create_mailbox("alice@example.com", "SharedProject", None)
+            .await
+            .unwrap();
+        assert!(store
+            .my_rights("bob@example.com", shared_box.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .list_shared_mailboxes("bob@example.com")
+            .await
+            .unwrap()
+            .is_empty());
+
+        let granted = store
+            .set_acl("alice@example.com", shared_box.id, "bob@example.com", "lrs")
+            .await
+            .unwrap();
+        assert_eq!(granted.to_rfc4314_string(), "lrs");
+        let bob_rights = store
+            .my_rights("bob@example.com", shared_box.id)
+            .await
+            .unwrap();
+        assert!(bob_rights.contains(AclRight::Lookup));
+        assert!(bob_rights.contains(AclRight::Read));
+        assert!(!bob_rights.contains(AclRight::Insert));
+        assert_eq!(
+            store
+                .list_shared_mailboxes("bob@example.com")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .delete_acl("alice@example.com", shared_box.id, "bob@example.com")
+            .await
+            .unwrap();
+        assert!(store
+            .list_shared_mailboxes("bob@example.com")
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Sieve script rename preserves active flag.
+        store
+            .put_sieve_script("alice@example.com", "old", "keep;")
+            .await
+            .unwrap();
+        store
+            .set_active_sieve_script("alice@example.com", Some("old"))
+            .await
+            .unwrap();
+        store
+            .rename_sieve_script("alice@example.com", "old", "new")
+            .await
+            .unwrap();
+        let active = store
+            .get_active_sieve_script("alice@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.name, "new");
     }
 }

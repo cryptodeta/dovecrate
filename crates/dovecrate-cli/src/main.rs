@@ -266,11 +266,11 @@ async fn serve_with_store<S: MailStore + 'static>(
 
     if cfg.jmap.enabled {
         let listener = TcpListener::bind(cfg.jmap.bind).await?;
-        let app = dovecrate_jmap::router(dovecrate_jmap::JmapState {
-            store: Arc::clone(&store),
-            fts: Some(Arc::clone(&fts)),
-            base_url: cfg.jmap.base_url.clone(),
-        });
+        let app = dovecrate_jmap::router(dovecrate_jmap::JmapState::new(
+            Arc::clone(&store),
+            Some(Arc::clone(&fts)),
+            cfg.jmap.base_url.clone(),
+        ));
         let token = shutdown.clone();
         info!(addr = %cfg.jmap.bind, "JMAP HTTP server listening");
         handles.push(tokio::spawn(async move {

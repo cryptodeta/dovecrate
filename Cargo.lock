@@ -512,6 +512,7 @@ name = "dovecrate-fts"
 version = "0.2.0"
 dependencies = [
  "dovecrate-store",
+ "mail-parser",
  "tantivy",
  "tempfile",
  "thiserror 2.0.21",
@@ -523,10 +524,13 @@ dependencies = [
 name = "dovecrate-imap"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "base64",
  "bytes",
+ "chrono",
  "dovecrate-fts",
  "dovecrate-lmtp",
+ "dovecrate-sieve",
  "dovecrate-store",
  "rcgen",
  "rustls",
@@ -540,6 +544,7 @@ dependencies = [
 name = "dovecrate-jmap"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64",
  "bytes",
@@ -549,6 +554,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "tower",
  "tracing",
  "uuid",
@@ -588,10 +594,12 @@ dependencies = [
 name = "dovecrate-sieve"
 version = "0.2.0"
 dependencies = [
+ "async-trait",
  "base64",
  "chrono",
  "dovecrate-store",
  "rcgen",
+ "regex",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
@@ -2675,6 +2683,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

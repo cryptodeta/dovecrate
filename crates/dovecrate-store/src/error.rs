@@ -3,7 +3,7 @@ use thiserror::Error;
 /// Result alias for storage operations.
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Errors returned by `MailStore` and `BlobStore` implementations.
+/// Errors returned by MailStore and BlobStore implementations.
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("account not found: {0}")]
@@ -31,8 +31,14 @@ pub enum StoreError {
         limit: u64,
     },
 
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+
     #[error("script not found: {0}")]
     ScriptNotFound(String),
+
+    #[error("script already exists: {0}")]
+    ScriptAlreadyExists(String),
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -8,11 +8,12 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::Bytes;
-use dovecrate_fts::{FtsIndex, FtsQuery};
+use dovecrate_fts::FtsIndex;
+use dovecrate_sieve::{ImapSieveCause, ImapSieveEngine, ImapSieveEvent};
 use dovecrate_store::{
-    extract_header_fields, extract_mime_part, split_headers_and_body, AppendRequest, Flag,
-    FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, ParsedMime, SearchQuery,
-    StoreEvent,
+    extract_header_fields, extract_mime_part, split_headers_and_body, AclRight, AppendRequest,
+    Flag, FlagOperation, FlagUpdate, MailStore, MailboxId, MessageMeta, ParsedMime, StoreEvent,
+    ALL_STANDARD_RIGHTS,
 };
 use rustls::ServerConfig;
 use tokio::io::{
@@ -25,12 +26,16 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, info_span, warn, Instrument};
 
+use crate::ext::{
+    eval_imap_search, eval_imap_sort, eval_imap_thread, format_uid_set, parse_shared_mailbox_path,
+    parse_xoauth2_payload, split_esearch_return, OAuth2Verifier,
+};
 use crate::parser::{
     mailbox_matches_pattern, parse_literal_marker, parse_paren_list, resolve_sequence_set,
     split_imap_args,
 };
 
-const BASE_CAPABILITIES: &str = "IMAP4rev1 IMAP4rev2 AUTH=PLAIN IDLE UIDPLUS MOVE NAMESPACE CONDSTORE LITERAL+ SPECIAL-USE LIST-EXTENDED LIST-STATUS";
+const BASE_CAPABILITIES: &str = "IMAP4rev1 IMAP4rev2 AUTH=PLAIN AUTH=XOAUTH2 IDLE UIDPLUS MOVE NAMESPACE CONDSTORE QRESYNC ACL QUOTA ESEARCH SORT THREAD=REFERENCES THREAD=ORDEREDSUBJECT ENABLE ID UNSELECT LITERAL+ SPECIAL-USE LIST-EXTENDED LIST-STATUS";
 
 /// Configuration for `ImapServer`.
 #[derive(Debug, Clone)]
@@ -43,6 +48,8 @@ pub struct ImapConfig {
     pub idle_timeout: Duration,
     pub max_line_bytes: usize,
     pub max_literal_bytes: usize,
+    pub oauth2_verifier: Option<Arc<dyn OAuth2Verifier>>,
+    pub imapsieve: Option<Arc<ImapSieveEngine>>,
 }
 
 impl Default for ImapConfig {
@@ -56,6 +63,8 @@ impl Default for ImapConfig {
             idle_timeout: Duration::from_secs(1800),
             max_line_bytes: 32 * 1024,
             max_literal_bytes: 50 * 1024 * 1024,
+            oauth2_verifier: None,
+            imapsieve: None,
         }
     }
 }
@@ -170,9 +179,13 @@ impl AsyncWrite for ImapStream {
 #[derive(Debug, Default)]
 struct SessionState {
     account: Option<String>,
+    selected_owner: Option<String>,
     selected_mailbox: Option<MailboxId>,
+    selected_mailbox_name: Option<String>,
     read_only: bool,
     is_tls: bool,
+    condstore_enabled: bool,
+    qresync_enabled: bool,
 }
 
 fn capabilities_str(config: &ImapConfig, is_tls: bool) -> String {
@@ -359,7 +372,11 @@ pub async fn handle_imap_session<S: MailStore>(
             }
             "AUTHENTICATE" => {
                 let args = split_imap_args(args_raw);
-                if args.is_empty() || !args[0].eq_ignore_ascii_case("PLAIN") {
+                let mech = args
+                    .first()
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                if mech != "PLAIN" && mech != "XOAUTH2" {
                     let resp = format!("{tag} NO Unsupported AUTHENTICATE mechanism\r\n");
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                     continue;
@@ -381,12 +398,28 @@ pub async fn handle_imap_session<S: MailStore>(
                 };
 
                 let ok_user = if let Ok(decoded) = BASE64.decode(b64.trim()) {
-                    let fields: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
-                    if fields.len() == 3 {
-                        let user = String::from_utf8_lossy(fields[1]).into_owned();
-                        let pass = String::from_utf8_lossy(fields[2]).into_owned();
-                        if store.authenticate(&user, &pass).await.unwrap_or(false) {
-                            Some(user.to_ascii_lowercase())
+                    if mech == "PLAIN" {
+                        let fields: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
+                        if fields.len() == 3 {
+                            let user = String::from_utf8_lossy(fields[1]).into_owned();
+                            let pass = String::from_utf8_lossy(fields[2]).into_owned();
+                            if store.authenticate(&user, &pass).await.unwrap_or(false) {
+                                Some(user.to_ascii_lowercase())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else if let Some((user, token)) = parse_xoauth2_payload(&decoded) {
+                        if let Some(verifier) = &config.oauth2_verifier {
+                            if verifier.verify(&user, &token).await
+                                && store.get_mailbox(&user, "INBOX").await.is_ok()
+                            {
+                                Some(user.to_ascii_lowercase())
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -407,6 +440,284 @@ pub async fn handle_imap_session<S: MailStore>(
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                 }
             }
+            "ENABLE" => {
+                if state.account.is_none() {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let mut enabled = Vec::new();
+                for cap in split_imap_args(args_raw) {
+                    match cap.to_ascii_uppercase().as_str() {
+                        "CONDSTORE" => {
+                            state.condstore_enabled = true;
+                            enabled.push("CONDSTORE");
+                        }
+                        "QRESYNC" => {
+                            state.condstore_enabled = true;
+                            state.qresync_enabled = true;
+                            enabled.push("QRESYNC");
+                        }
+                        _ => {}
+                    }
+                }
+                let mut resp = String::new();
+                if !enabled.is_empty() {
+                    resp.push_str(&format!("* ENABLED {}\r\n", enabled.join(" ")));
+                }
+                resp.push_str(&format!("{tag} OK ENABLE completed\r\n"));
+                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+            }
+            "ID" => {
+                let resp = format!(
+                    "* ID (\"name\" \"dovecrate\" \"version\" \"0.2.0\" \"vendor\" \"Mailox\")\r\n\
+                     {tag} OK ID completed\r\n"
+                );
+                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+            }
+            "UNSELECT" => {
+                state.selected_mailbox = None;
+                state.selected_owner = None;
+                state.selected_mailbox_name = None;
+                state.read_only = false;
+                let resp = format!("{tag} OK UNSELECT completed\r\n");
+                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+            }
+            "GETQUOTAROOT" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                let mb_name = args.first().map_or("INBOX", String::as_str);
+                match store.get_quota(account).await {
+                    Ok(q) => {
+                        let used_kib = q.used_bytes.div_ceil(1024);
+                        let limit_kib = q.limit_bytes.div_ceil(1024);
+                        let resp = format!(
+                            "* QUOTAROOT \"{mb_name}\" \"\"\r\n\
+                             * QUOTA \"\" (STORAGE {used_kib} {limit_kib} MESSAGE {} 1000000)\r\n\
+                             {tag} OK GETQUOTAROOT completed\r\n",
+                            q.message_count
+                        );
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "GETQUOTA" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                match store.get_quota(account).await {
+                    Ok(q) => {
+                        let used_kib = q.used_bytes.div_ceil(1024);
+                        let limit_kib = q.limit_bytes.div_ceil(1024);
+                        let resp = format!(
+                            "* QUOTA \"\" (STORAGE {used_kib} {limit_kib} MESSAGE {} 1000000)\r\n\
+                             {tag} OK GETQUOTA completed\r\n",
+                            q.message_count
+                        );
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "GETACL" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                if args.is_empty() {
+                    let resp = format!("{tag} BAD GETACL requires mailbox\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
+                    Ok(mb) => {
+                        let rights = store.my_rights(account, mb.id).await.unwrap_or_default();
+                        if !rights.contains(AclRight::Admin) {
+                            let resp =
+                                format!("{tag} NO Permission denied (requires 'a' right)\r\n");
+                            write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                .await?;
+                            continue;
+                        }
+                        let entries = store.get_acl(&owner, mb.id).await.unwrap_or_default();
+                        let pairs = entries
+                            .iter()
+                            .map(|e| format!("\"{}\" \"{}\"", e.identifier, e.rights))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let resp = format!(
+                            "* ACL \"{}\" {pairs}\r\n{tag} OK GETACL completed\r\n",
+                            args[0]
+                        );
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "SETACL" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                if args.len() < 3 {
+                    let resp =
+                        format!("{tag} BAD SETACL requires mailbox, identifier, and rights\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
+                    Ok(mb) => {
+                        let rights = store.my_rights(account, mb.id).await.unwrap_or_default();
+                        if !rights.contains(AclRight::Admin) {
+                            let resp =
+                                format!("{tag} NO Permission denied (requires 'a' right)\r\n");
+                            write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                .await?;
+                            continue;
+                        }
+                        match store.set_acl(&owner, mb.id, &args[1], &args[2]).await {
+                            Ok(_) => {
+                                let resp = format!("{tag} OK SETACL completed\r\n");
+                                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                    .await?;
+                            }
+                            Err(e) => {
+                                let resp = format!("{tag} NO {e}\r\n");
+                                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                    .await?;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "DELETEACL" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                if args.len() < 2 {
+                    let resp = format!("{tag} BAD DELETEACL requires mailbox and identifier\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
+                    Ok(mb) => {
+                        let rights = store.my_rights(account, mb.id).await.unwrap_or_default();
+                        if !rights.contains(AclRight::Admin) {
+                            let resp =
+                                format!("{tag} NO Permission denied (requires 'a' right)\r\n");
+                            write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                .await?;
+                            continue;
+                        }
+                        match store.delete_acl(&owner, mb.id, &args[1]).await {
+                            Ok(()) => {
+                                let resp = format!("{tag} OK DELETEACL completed\r\n");
+                                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                    .await?;
+                            }
+                            Err(e) => {
+                                let resp = format!("{tag} NO {e}\r\n");
+                                write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                    .await?;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "MYRIGHTS" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                if args.is_empty() {
+                    let resp = format!("{tag} BAD MYRIGHTS requires mailbox\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
+                    Ok(mb) => {
+                        let rights = store.my_rights(account, mb.id).await.unwrap_or_default();
+                        let resp = format!(
+                            "* MYRIGHTS \"{}\" \"{rights}\"\r\n{tag} OK MYRIGHTS completed\r\n",
+                            args[0]
+                        );
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
+            "LISTRIGHTS" => {
+                let Some(account) = &state.account else {
+                    let resp = format!("{tag} NO Not authenticated\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                };
+                let args = split_imap_args(args_raw);
+                if args.len() < 2 {
+                    let resp = format!("{tag} BAD LISTRIGHTS requires mailbox and identifier\r\n");
+                    write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    continue;
+                }
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
+                    Ok(_) => {
+                        let optional = ALL_STANDARD_RIGHTS
+                            .chars()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let resp = format!(
+                            "* LISTRIGHTS \"{}\" \"{}\" \"\" {optional}\r\n{tag} OK LISTRIGHTS completed\r\n",
+                            args[0], args[1]
+                        );
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                    Err(e) => {
+                        let resp = format!("{tag} NO {e}\r\n");
+                        write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
+                    }
+                }
+            }
             "IDLE" => {
                 let (Some(account), Some(mb_id)) = (state.account.clone(), state.selected_mailbox)
                 else {
@@ -423,7 +734,7 @@ pub async fn handle_imap_session<S: MailStore>(
                     continue;
                 }
                 let resp = format!(
-                    "* NAMESPACE ((\"\" \"/\")) NIL NIL\r\n{tag} OK NAMESPACE completed\r\n"
+                    "* NAMESPACE ((\"\" \"/\")) ((\"Shared/\" \"/\")) NIL\r\n{tag} OK NAMESPACE completed\r\n"
                 );
                 write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
             }
@@ -482,6 +793,18 @@ pub async fn handle_imap_session<S: MailStore>(
                                         "* STATUS \"{}\" ({formatted})\r\n",
                                         mb.name
                                     ));
+                                }
+                            }
+                        }
+                        if cmd == "LIST" {
+                            if let Ok(shared_boxes) = store.list_shared_mailboxes(account).await {
+                                for smb in shared_boxes {
+                                    let full_name = format!("Shared/{}/{}", smb.account, smb.name);
+                                    if mailbox_matches_pattern(&full_name, &pattern) {
+                                        out.push_str(&format!(
+                                            "* LIST () \"/\" \"{full_name}\"\r\n"
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -599,30 +922,99 @@ pub async fn handle_imap_session<S: MailStore>(
                     write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                     continue;
                 }
-                match store.get_mailbox(account, &args[0]).await {
+                let (owner, mb_name) = resolve_mailbox_owner(account, &args[0]);
+                match store.get_mailbox(&owner, &mb_name).await {
                     Ok(mb) => {
+                        let rights = store.my_rights(account, mb.id).await.unwrap_or_default();
+                        if !rights.contains(AclRight::Read) {
+                            let resp =
+                                format!("{tag} NO Permission denied (requires 'r' right)\r\n");
+                            write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout)
+                                .await?;
+                            continue;
+                        }
                         let st = store
-                            .mailbox_status(account, mb.id)
+                            .mailbox_status(&owner, mb.id)
                             .await
                             .unwrap_or_default();
+                        state.selected_owner = Some(owner.clone());
                         state.selected_mailbox = Some(mb.id);
-                        state.read_only = cmd == "EXAMINE";
+                        state.selected_mailbox_name = Some(mb.name.clone());
+                        state.read_only = cmd == "EXAMINE"
+                            || (!rights.contains(AclRight::Write)
+                                && !rights.contains(AclRight::Seen)
+                                && !rights.contains(AclRight::DeleteMessages));
+
+                        let mut qresync_params: Option<(u32, u64)> = None;
+                        if args.len() >= 2 {
+                            let sel_params = parse_paren_list(&args[1]);
+                            let mut idx = 0;
+                            while idx < sel_params.len() {
+                                let p = sel_params[idx].to_ascii_uppercase();
+                                if p == "CONDSTORE" {
+                                    state.condstore_enabled = true;
+                                } else if p == "QRESYNC" && idx + 1 < sel_params.len() {
+                                    state.condstore_enabled = true;
+                                    state.qresync_enabled = true;
+                                    let qargs = parse_paren_list(&sel_params[idx + 1]);
+                                    if qargs.len() >= 2 {
+                                        if let (Ok(uv), Ok(ms)) =
+                                            (qargs[0].parse::<u32>(), qargs[1].parse::<u64>())
+                                        {
+                                            qresync_params = Some((uv, ms));
+                                        }
+                                    }
+                                    idx += 1;
+                                }
+                                idx += 1;
+                            }
+                        }
+
                         let access = if state.read_only {
                             "READ-ONLY"
                         } else {
                             "READ-WRITE"
                         };
-                        let resp = format!(
+                        let mut resp = format!(
                             "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n\
                              * OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted\r\n\
                              * {} EXISTS\r\n\
                              * {} RECENT\r\n\
                              * OK [UIDVALIDITY {}] UIDs valid\r\n\
                              * OK [UIDNEXT {}] Predicted next UID\r\n\
-                             * OK [HIGHESTMODSEQ {}] Highest modseq\r\n\
-                             {tag} OK [{access}] {cmd} completed\r\n",
+                             * OK [HIGHESTMODSEQ {}] Highest modseq\r\n",
                             st.messages, st.recent, st.uid_validity, st.uid_next, st.highest_modseq
                         );
+
+                        if let Some((req_uv, since_ms)) = qresync_params {
+                            if req_uv == st.uid_validity {
+                                let vanished = store
+                                    .list_vanished_since(&owner, mb.id, since_ms)
+                                    .await
+                                    .unwrap_or_default();
+                                if !vanished.is_empty() {
+                                    resp.push_str(&format!(
+                                        "* VANISHED (EARLIER) {}\r\n",
+                                        format_uid_set(&vanished)
+                                    ));
+                                }
+                                let all_msgs =
+                                    store.list_messages(&owner, mb.id).await.unwrap_or_default();
+                                for (i, m) in all_msgs.iter().enumerate() {
+                                    if m.modseq > since_ms {
+                                        let fl = format_flags(&m.flags);
+                                        resp.push_str(&format!(
+                                            "* {} FETCH (UID {} FLAGS ({fl}) MODSEQ ({}))\r\n",
+                                            i + 1,
+                                            m.uid,
+                                            m.modseq
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        resp.push_str(&format!("{tag} OK [{access}] {cmd} completed\r\n"));
                         write_bytes(reader.get_mut(), resp.as_bytes(), config.io_timeout).await?;
                     }
                     Err(e) => {
@@ -746,11 +1138,11 @@ pub async fn handle_imap_session<S: MailStore>(
                     &sub_raw,
                     sub_args,
                     true,
-                    config.io_timeout,
+                    &config,
                 )
                 .await?;
             }
-            "SEARCH" | "FETCH" | "STORE" | "COPY" | "MOVE" => {
+            "SEARCH" | "SORT" | "THREAD" | "FETCH" | "STORE" | "COPY" | "MOVE" => {
                 dispatch_mailbox_cmd(
                     reader.get_mut(),
                     &store,
@@ -760,7 +1152,7 @@ pub async fn handle_imap_session<S: MailStore>(
                     &cmd,
                     args_raw,
                     false,
-                    config.io_timeout,
+                    &config,
                 )
                 .await?;
             }
@@ -928,6 +1320,18 @@ async fn handle_append<S: MailStore>(
             if let Some(index) = fts {
                 let _ = index.index_raw_message(account, meta.mailbox_id, meta.uid, &raw);
             }
+            if let Some(engine) = &config.imapsieve {
+                let _ = engine
+                    .handle_event(&ImapSieveEvent {
+                        account: account.to_string(),
+                        cause: ImapSieveCause::Append,
+                        mailbox: mailbox_name.clone(),
+                        source_mailbox: None,
+                        changed_flags: Vec::new(),
+                        raw_message: raw.to_vec(),
+                    })
+                    .await;
+            }
             let uid_validity = store
                 .get_mailbox_by_id(account, meta.mailbox_id)
                 .await
@@ -956,35 +1360,38 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
     cmd: &str,
     args_raw: &str,
     is_uid: bool,
-    io_timeout: Duration,
+    config: &ImapConfig,
 ) -> std::io::Result<()> {
+    let io_timeout = config.io_timeout;
     let (Some(account), Some(mb_id)) = (&state.account, state.selected_mailbox) else {
         let resp = format!("{tag} BAD No mailbox selected\r\n");
         write_bytes(writer, resp.as_bytes(), io_timeout).await?;
         return Ok(());
     };
-
-    let messages = store
-        .list_messages(account, mb_id)
-        .await
-        .unwrap_or_default();
+    let owner = state.selected_owner.as_deref().unwrap_or(account.as_str());
+    let messages = store.list_messages(owner, mb_id).await.unwrap_or_default();
 
     match cmd {
         "EXPUNGE" if is_uid => {
-            if state.read_only {
-                let resp = format!("{tag} NO Mailbox is read-only\r\n");
+            let rights = store.my_rights(account, mb_id).await.unwrap_or_default();
+            if state.read_only || !rights.contains(AclRight::Expunge) {
+                let resp = format!("{tag} NO Permission denied\r\n");
                 write_bytes(writer, resp.as_bytes(), io_timeout).await?;
                 return Ok(());
             }
             let target_uids = resolve_target_uids(&messages, args_raw.trim(), true);
-            match store.expunge_uids(account, mb_id, &target_uids).await {
+            match store.expunge_uids(owner, mb_id, &target_uids).await {
                 Ok(expunged) => {
                     let mut out = String::new();
-                    let mut offset = 0usize;
-                    for (idx, m) in messages.iter().enumerate() {
-                        if expunged.contains(&m.uid) {
-                            out.push_str(&format!("* {} EXPUNGE\r\n", idx + 1 - offset));
-                            offset += 1;
+                    if state.qresync_enabled && !expunged.is_empty() {
+                        out.push_str(&format!("* VANISHED {}\r\n", format_uid_set(&expunged)));
+                    } else {
+                        let mut offset = 0usize;
+                        for (idx, m) in messages.iter().enumerate() {
+                            if expunged.contains(&m.uid) {
+                                out.push_str(&format!("* {} EXPUNGE\r\n", idx + 1 - offset));
+                                offset += 1;
+                            }
                         }
                     }
                     out.push_str(&format!("{tag} OK UID EXPUNGE completed\r\n"));
@@ -997,23 +1404,110 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
             }
         }
         "SEARCH" => {
-            let matching_uids = run_search(store, fts, account, mb_id, &messages, args_raw).await;
-            let ids: Vec<String> = if is_uid {
-                matching_uids.iter().map(ToString::to_string).collect()
+            let tokens = split_imap_args(args_raw);
+            let (esearch, criteria) = split_esearch_return(&tokens);
+            let bodies = load_bodies_if_needed(store, owner, mb_id, &messages, criteria).await;
+            let matching_uids = eval_imap_search(owner, mb_id, &messages, &bodies, fts, criteria);
+            let ids: Vec<u32> = if is_uid {
+                matching_uids.clone()
             } else {
                 messages
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| matching_uids.contains(&m.uid))
-                    .map(|(idx, _)| (idx + 1).to_string())
+                    .map(|(idx, _)| (idx as u32) + 1)
                     .collect()
             };
-            let line = if ids.is_empty() {
+
+            let line = if esearch.enabled {
+                let mut parts = vec![format!("(TAG \"{tag}\")")];
+                if is_uid {
+                    parts.push("UID".to_string());
+                }
+                if esearch.min {
+                    if let Some(&min_id) = ids.first() {
+                        parts.push(format!("MIN {min_id}"));
+                    }
+                }
+                if esearch.max {
+                    if let Some(&max_id) = ids.last() {
+                        parts.push(format!("MAX {max_id}"));
+                    }
+                }
+                if esearch.count {
+                    parts.push(format!("COUNT {}", ids.len()));
+                }
+                if esearch.all && !ids.is_empty() {
+                    parts.push(format!("ALL {}", format_uid_set(&ids)));
+                }
+                format!("* ESEARCH {}\r\n", parts.join(" "))
+            } else if ids.is_empty() {
                 "* SEARCH\r\n".to_string()
             } else {
-                format!("* SEARCH {}\r\n", ids.join(" "))
+                let s = ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("* SEARCH {s}\r\n")
             };
             let resp = format!("{line}{tag} OK SEARCH completed\r\n");
+            write_bytes(writer, resp.as_bytes(), io_timeout).await?;
+        }
+        "SORT" => {
+            let tokens = split_imap_args(args_raw);
+            if tokens.len() < 3 {
+                let resp =
+                    format!("{tag} BAD SORT requires (criteria) charset search-criteria\r\n");
+                write_bytes(writer, resp.as_bytes(), io_timeout).await?;
+                return Ok(());
+            }
+            let criteria = &tokens[2..];
+            let bodies = load_bodies_if_needed(store, owner, mb_id, &messages, criteria).await;
+            let matched = eval_imap_search(owner, mb_id, &messages, &bodies, fts, criteria);
+            let sorted_uids = eval_imap_sort(&messages, &matched, &tokens[0]);
+            let seq_by_uid: HashMap<u32, u32> = messages
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.uid, (i as u32) + 1))
+                .collect();
+            let ids: Vec<String> = sorted_uids
+                .iter()
+                .map(|u| {
+                    if is_uid {
+                        u.to_string()
+                    } else {
+                        seq_by_uid.get(u).copied().unwrap_or(*u).to_string()
+                    }
+                })
+                .collect();
+            let line = if ids.is_empty() {
+                "* SORT\r\n".to_string()
+            } else {
+                format!("* SORT {}\r\n", ids.join(" "))
+            };
+            let resp = format!("{line}{tag} OK SORT completed\r\n");
+            write_bytes(writer, resp.as_bytes(), io_timeout).await?;
+        }
+        "THREAD" => {
+            let tokens = split_imap_args(args_raw);
+            if tokens.len() < 3 {
+                let resp =
+                    format!("{tag} BAD THREAD requires algorithm charset search-criteria\r\n");
+                write_bytes(writer, resp.as_bytes(), io_timeout).await?;
+                return Ok(());
+            }
+            let algorithm = &tokens[0];
+            let criteria = &tokens[2..];
+            let bodies = load_bodies_if_needed(store, owner, mb_id, &messages, criteria).await;
+            let matched = eval_imap_search(owner, mb_id, &messages, &bodies, fts, criteria);
+            let tree = eval_imap_thread(&messages, &matched, algorithm, is_uid);
+            let line = if tree.is_empty() {
+                "* THREAD\r\n".to_string()
+            } else {
+                format!("* THREAD {tree}\r\n")
+            };
+            let resp = format!("{line}{tag} OK THREAD completed\r\n");
             write_bytes(writer, resp.as_bytes(), io_timeout).await?;
         }
         "FETCH" => {
@@ -1023,13 +1517,52 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
                 write_bytes(writer, resp.as_bytes(), io_timeout).await?;
                 return Ok(());
             }
+            let mut changed_since: Option<u64> = None;
+            let mut report_vanished = false;
+            let mut item_args = &args[1..];
+            if args.len() >= 3 && args[args.len() - 1].starts_with('(') {
+                let mods = parse_paren_list(&args[args.len() - 1]);
+                if mods
+                    .first()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("CHANGEDSINCE"))
+                {
+                    if let Some(ms_str) = mods.get(1) {
+                        changed_since = ms_str.parse::<u64>().ok();
+                    }
+                    report_vanished = mods.iter().any(|m| m.eq_ignore_ascii_case("VANISHED"));
+                    item_args = &args[1..args.len() - 1];
+                }
+            }
+
+            if let Some(since_ms) = changed_since {
+                if report_vanished && is_uid {
+                    let vanished = store
+                        .list_vanished_since(owner, mb_id, since_ms)
+                        .await
+                        .unwrap_or_default();
+                    if !vanished.is_empty() {
+                        let vline =
+                            format!("* VANISHED (EARLIER) {}\r\n", format_uid_set(&vanished));
+                        write_bytes(writer, vline.as_bytes(), io_timeout).await?;
+                    }
+                }
+            }
+
             let targets = resolve_target_messages(&messages, &args[0], is_uid);
-            let items = expand_fetch_items(&args[1..], is_uid);
+            let mut items = expand_fetch_items(item_args, is_uid);
+            if changed_since.is_some() && !items.iter().any(|i| i.eq_ignore_ascii_case("MODSEQ")) {
+                items.push("MODSEQ".to_string());
+            }
 
             for (seq_num, msg) in targets {
+                if let Some(since_ms) = changed_since {
+                    if msg.modseq <= since_ms {
+                        continue;
+                    }
+                }
                 let resp = build_fetch_response(
                     store,
-                    account,
+                    owner,
                     mb_id,
                     seq_num,
                     msg,
@@ -1054,8 +1587,19 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
                 write_bytes(writer, resp.as_bytes(), io_timeout).await?;
                 return Ok(());
             }
+            let (unchanged_since, mode_arg, flags_arg) = if args.len() >= 4
+                && args[1].starts_with('(')
+                && args[1].to_ascii_uppercase().contains("UNCHANGEDSINCE")
+            {
+                let mods = parse_paren_list(&args[1]);
+                let ms = mods.get(1).and_then(|s| s.parse::<u64>().ok());
+                (ms, &args[2], &args[3])
+            } else {
+                (None, &args[1], &args[2])
+            };
+
             let target_uids = resolve_target_uids(&messages, &args[0], is_uid);
-            let mode_upper = args[1].to_ascii_uppercase();
+            let mode_upper = mode_arg.to_ascii_uppercase();
             let silent = mode_upper.ends_with(".SILENT");
             let operation = if mode_upper.starts_with("+FLAGS") {
                 FlagOperation::Add
@@ -1064,24 +1608,74 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
             } else {
                 FlagOperation::Set
             };
-            let flags: BTreeSet<Flag> = parse_paren_list(&args[2])
+            let flags: BTreeSet<Flag> = parse_paren_list(flags_arg)
                 .into_iter()
                 .map(|f| Flag::parse_imap(&f))
                 .collect();
 
-            match store
-                .update_flags(
-                    account,
-                    mb_id,
-                    &target_uids,
-                    FlagUpdate { operation, flags },
-                )
-                .await
+            let rights = store.my_rights(account, mb_id).await.unwrap_or_default();
+            let needs_seen = flags.contains(&Flag::Seen);
+            let needs_del = flags.contains(&Flag::Deleted);
+            let needs_other = flags
+                .iter()
+                .any(|f| !matches!(f, Flag::Seen | Flag::Deleted));
+            if (needs_seen && !rights.contains(AclRight::Seen))
+                || (needs_del && !rights.contains(AclRight::DeleteMessages))
+                || (needs_other && !rights.contains(AclRight::Write))
             {
-                Ok(updated) => {
+                let resp = format!("{tag} NO Permission denied for requested flag update\r\n");
+                write_bytes(writer, resp.as_bytes(), io_timeout).await?;
+                return Ok(());
+            }
+
+            let changed_flag_names: Vec<String> =
+                flags.iter().map(|f| f.as_imap_str().to_string()).collect();
+
+            let store_res = if let Some(since_ms) = unchanged_since {
+                store
+                    .update_flags_unchangedsince(
+                        owner,
+                        mb_id,
+                        &target_uids,
+                        FlagUpdate { operation, flags },
+                        since_ms,
+                    )
+                    .await
+            } else {
+                store
+                    .update_flags(owner, mb_id, &target_uids, FlagUpdate { operation, flags })
+                    .await
+                    .map(|updated| dovecrate_store::ConditionalStoreResult {
+                        updated,
+                        modified_uids: Vec::new(),
+                    })
+            };
+
+            match store_res {
+                Ok(res) => {
+                    if let Some(engine) = &config.imapsieve {
+                        let mb_name = state
+                            .selected_mailbox_name
+                            .clone()
+                            .unwrap_or_else(|| "INBOX".to_string());
+                        for u in &res.updated {
+                            if let Ok(raw) = store.get_message_body(owner, mb_id, u.uid).await {
+                                let _ = engine
+                                    .handle_event(&ImapSieveEvent {
+                                        account: owner.to_string(),
+                                        cause: ImapSieveCause::Flag,
+                                        mailbox: mb_name.clone(),
+                                        source_mailbox: None,
+                                        changed_flags: changed_flag_names.clone(),
+                                        raw_message: raw.to_vec(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                     let mut out = String::new();
                     if !silent {
-                        for u in updated {
+                        for u in res.updated {
                             if let Some(pos) = messages.iter().position(|m| m.uid == u.uid) {
                                 let flag_str = format_flags(&u.flags);
                                 out.push_str(&format!(
@@ -1093,7 +1687,14 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    out.push_str(&format!("{tag} OK STORE completed\r\n"));
+                    if res.modified_uids.is_empty() {
+                        out.push_str(&format!("{tag} OK STORE completed\r\n"));
+                    } else {
+                        out.push_str(&format!(
+                            "{tag} OK [MODIFIED {}] Conditional STORE failed for modified messages\r\n",
+                            format_uid_set(&res.modified_uids)
+                        ));
+                    }
                     write_bytes(writer, out.as_bytes(), io_timeout).await?;
                 }
                 Err(e) => {
@@ -1111,41 +1712,62 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
             }
             let target_uids = resolve_target_uids(&messages, &args[0], is_uid);
             let dest = &args[1];
+
+            let mut raw_snapshots: Vec<Vec<u8>> = Vec::new();
+            if config.imapsieve.is_some() {
+                for &uid in &target_uids {
+                    if let Ok(raw) = store.get_message_body(owner, mb_id, uid).await {
+                        raw_snapshots.push(raw.to_vec());
+                    }
+                }
+            }
+
             let res = if cmd == "MOVE" {
-                store
-                    .move_messages(account, mb_id, &target_uids, dest)
-                    .await
+                store.move_messages(owner, mb_id, &target_uids, dest).await
             } else {
-                store
-                    .copy_messages(account, mb_id, &target_uids, dest)
-                    .await
+                store.copy_messages(owner, mb_id, &target_uids, dest).await
             };
             match res {
                 Ok(new_uids) => {
+                    if let Some(engine) = &config.imapsieve {
+                        let src_name = state.selected_mailbox_name.clone();
+                        for raw_msg in raw_snapshots {
+                            let _ = engine
+                                .handle_event(&ImapSieveEvent {
+                                    account: owner.to_string(),
+                                    cause: ImapSieveCause::Copy,
+                                    mailbox: dest.clone(),
+                                    source_mailbox: src_name.clone(),
+                                    changed_flags: Vec::new(),
+                                    raw_message: raw_msg,
+                                })
+                                .await;
+                        }
+                    }
+
                     let mut out = String::new();
                     if cmd == "MOVE" {
-                        let mut offset = 0usize;
-                        for (idx, m) in messages.iter().enumerate() {
-                            if target_uids.contains(&m.uid) {
-                                out.push_str(&format!("* {} EXPUNGE\r\n", idx + 1 - offset));
-                                offset += 1;
+                        if state.qresync_enabled && !target_uids.is_empty() {
+                            out.push_str(&format!(
+                                "* VANISHED {}\r\n",
+                                format_uid_set(&target_uids)
+                            ));
+                        } else {
+                            let mut offset = 0usize;
+                            for (idx, m) in messages.iter().enumerate() {
+                                if target_uids.contains(&m.uid) {
+                                    out.push_str(&format!("* {} EXPUNGE\r\n", idx + 1 - offset));
+                                    offset += 1;
+                                }
                             }
                         }
                     }
                     let dest_uv = store
-                        .get_mailbox(account, dest)
+                        .get_mailbox(owner, dest)
                         .await
                         .map_or(1, |m| m.uid_validity);
-                    let src_set = target_uids
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let dst_set = new_uids
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
+                    let src_set = format_uid_set(&target_uids);
+                    let dst_set = format_uid_set(&new_uids);
                     if new_uids.is_empty() {
                         out.push_str(&format!("{tag} OK {cmd} completed\r\n"));
                     } else {
@@ -1170,135 +1792,34 @@ async fn dispatch_mailbox_cmd<S: MailStore, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn run_search<S: MailStore>(
-    store: &Arc<S>,
-    fts: Option<&FtsIndex>,
-    account: &str,
-    mailbox_id: MailboxId,
-    messages: &[MessageMeta],
-    args_raw: &str,
-) -> Vec<u32> {
-    let tokens = split_imap_args(args_raw);
-    let mut query = SearchQuery::default();
-    let mut fts_terms: Vec<String> = Vec::new();
-    let mut larger_than: Option<u64> = None;
-    let mut smaller_than: Option<u64> = None;
-    let mut uid_filter: Option<Vec<u32>> = None;
-
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].to_ascii_uppercase().as_str() {
-            "SEEN" => query.seen = Some(true),
-            "UNSEEN" => query.seen = Some(false),
-            "FLAGGED" => query.flagged = Some(true),
-            "UNFLAGGED" => query.flagged = Some(false),
-            "DELETED" => query.deleted = Some(true),
-            "UNDELETED" => query.deleted = Some(false),
-            "FROM" if i + 1 < tokens.len() => {
-                i += 1;
-                query.from_contains = Some(tokens[i].clone());
-                fts_terms.push(tokens[i].clone());
-            }
-            "TO" if i + 1 < tokens.len() => {
-                i += 1;
-                query.to_contains = Some(tokens[i].clone());
-            }
-            "SUBJECT" if i + 1 < tokens.len() => {
-                i += 1;
-                query.subject_contains = Some(tokens[i].clone());
-                fts_terms.push(tokens[i].clone());
-            }
-            "BODY" if i + 1 < tokens.len() => {
-                i += 1;
-                query.body_contains = Some(tokens[i].clone());
-                fts_terms.push(tokens[i].clone());
-            }
-            "TEXT" if i + 1 < tokens.len() => {
-                i += 1;
-                query.text_contains = Some(tokens[i].clone());
-                fts_terms.push(tokens[i].clone());
-            }
-            "LARGER" if i + 1 < tokens.len() => {
-                i += 1;
-                larger_than = tokens[i].parse::<u64>().ok();
-            }
-            "SMALLER" if i + 1 < tokens.len() => {
-                i += 1;
-                smaller_than = tokens[i].parse::<u64>().ok();
-            }
-            "UID" if i + 1 < tokens.len() => {
-                i += 1;
-                uid_filter = Some(resolve_target_uids(messages, &tokens[i], true));
-            }
-            "CHARSET" if i + 1 < tokens.len() => {
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let mut candidate_uids: Option<BTreeSet<u32>> = None;
-    if !fts_terms.is_empty() {
-        if let Some(index) = fts {
-            let fts_q = FtsQuery::new(account, fts_terms.join(" ")).in_mailbox(mailbox_id);
-            if let Ok(hits) = index.search(&fts_q) {
-                if !hits.is_empty() {
-                    candidate_uids = Some(hits.into_iter().map(|h| h.uid).collect());
-                }
-            }
-        }
-    }
-
-    let mut matched = if let Some(fts_uids) = candidate_uids {
-        messages
-            .iter()
-            .filter(|m| fts_uids.contains(&m.uid))
-            .filter(|m| {
-                query
-                    .seen
-                    .is_none_or(|s| m.flags.contains(&Flag::Seen) == s)
-            })
-            .filter(|m| {
-                query
-                    .flagged
-                    .is_none_or(|f| m.flags.contains(&Flag::Flagged) == f)
-            })
-            .filter(|m| {
-                query
-                    .deleted
-                    .is_none_or(|d| m.flags.contains(&Flag::Deleted) == d)
-            })
-            .map(|m| m.uid)
-            .collect()
+fn resolve_mailbox_owner(account: &str, raw_name: &str) -> (String, String) {
+    if let Some((owner, mb)) = parse_shared_mailbox_path(raw_name) {
+        (owner, mb)
     } else {
-        store
-            .search_messages(account, mailbox_id, &query)
-            .await
-            .unwrap_or_default()
-    };
+        (account.to_string(), raw_name.to_string())
+    }
+}
 
-    if let Some(min) = larger_than {
-        matched.retain(|uid| {
-            messages
-                .iter()
-                .find(|m| m.uid == *uid)
-                .is_some_and(|m| m.size > min)
-        });
+async fn load_bodies_if_needed<S: MailStore>(
+    store: &Arc<S>,
+    owner: &str,
+    mb_id: MailboxId,
+    messages: &[MessageMeta],
+    criteria: &[String],
+) -> HashMap<u32, String> {
+    let needs_body = criteria
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("BODY") || t.eq_ignore_ascii_case("TEXT"));
+    let mut map = HashMap::new();
+    if !needs_body {
+        return map;
     }
-    if let Some(max) = smaller_than {
-        matched.retain(|uid| {
-            messages
-                .iter()
-                .find(|m| m.uid == *uid)
-                .is_some_and(|m| m.size < max)
-        });
+    for m in messages {
+        if let Ok(raw) = store.get_message_body(owner, mb_id, m.uid).await {
+            map.insert(m.uid, String::from_utf8_lossy(&raw).into_owned());
+        }
     }
-    if let Some(allowed) = uid_filter {
-        matched.retain(|uid| allowed.contains(uid));
-    }
-
-    matched
+    map
 }
 
 fn expand_fetch_items(raw_args: &[String], is_uid: bool) -> Vec<String> {

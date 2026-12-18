@@ -51,6 +51,7 @@ pub struct IndexedDocument {
     pub to: String,
     pub headers: String,
     pub body: String,
+    pub attachments: String,
 }
 
 /// Full-text search query parameters.
@@ -111,6 +112,7 @@ struct FtsFields {
     to: Field,
     headers: Field,
     body: Field,
+    attachments: Field,
 }
 
 fn build_schema() -> (Schema, FtsFields) {
@@ -125,6 +127,7 @@ fn build_schema() -> (Schema, FtsFields) {
     let to = builder.add_text_field("to", TEXT | STORED);
     let headers = builder.add_text_field("headers", TEXT);
     let body = builder.add_text_field("body", TEXT);
+    let attachments = builder.add_text_field("attachments", TEXT);
     let schema = builder.build();
     let fields = FtsFields {
         doc_key,
@@ -137,6 +140,7 @@ fn build_schema() -> (Schema, FtsFields) {
         to,
         headers,
         body,
+        attachments,
     };
     (schema, fields)
 }
@@ -208,6 +212,7 @@ impl FtsIndex {
             self.fields.to => document.to.clone(),
             self.fields.headers => document.headers.clone(),
             self.fields.body => document.body.clone(),
+            self.fields.attachments => document.attachments.clone(),
         ))?;
         writer.commit()?;
         drop(writer);
@@ -233,6 +238,7 @@ impl FtsIndex {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let attachments = extract_searchable_attachments(raw);
         let doc = IndexedDocument {
             account: account.to_string(),
             mailbox_id,
@@ -243,6 +249,7 @@ impl FtsIndex {
             to: parsed.to.join(", "),
             headers: headers_flat,
             body,
+            attachments,
         };
         self.index_document(&doc)
     }
@@ -286,6 +293,7 @@ impl FtsIndex {
                 self.fields.to,
                 self.fields.headers,
                 self.fields.body,
+                self.fields.attachments,
             ],
         );
 
@@ -432,5 +440,89 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].uid, 42);
+    }
+}
+
+/// Extracts searchable attachment filenames and UTF-8 text from MIME attachments
+/// (text/*, application/json, application/xml, message/rfc822, .csv/.md/.txt/.html).
+fn extract_searchable_attachments(raw: &[u8]) -> String {
+    use mail_parser::{MessageParser, MimeHeaders};
+
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return String::new();
+    };
+    let mut chunks = Vec::new();
+    for att in msg.attachments() {
+        let filename = att.attachment_name().unwrap_or_default();
+        if !filename.is_empty() {
+            chunks.push(filename.to_string());
+        }
+        let ctype = att
+            .content_type()
+            .map(|ct| {
+                let sub = ct.subtype().unwrap_or_default();
+                format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let is_text_like = ctype.starts_with("text/")
+            || matches!(
+                ctype.as_str(),
+                "application/json" | "application/xml" | "application/csv" | "message/rfc822"
+            )
+            || filename.ends_with(".txt")
+            || filename.ends_with(".csv")
+            || filename.ends_with(".md")
+            || filename.ends_with(".json")
+            || filename.ends_with(".xml");
+        if is_text_like {
+            let bytes = att.contents();
+            // Cap indexed attachment text at 256 KiB per attachment for bounded memory.
+            let slice = &bytes[..bytes.len().min(256 * 1024)];
+            if let Ok(text) = std::str::from_utf8(slice) {
+                chunks.push(text.to_string());
+            }
+        }
+    }
+    chunks.join("\n")
+}
+
+#[cfg(test)]
+mod phase3_fts_tests {
+    use super::*;
+
+    #[test]
+    fn fts_indexes_attachment_filenames_and_text_content() {
+        let idx = FtsIndex::open_in_ram().unwrap();
+        let mb = Uuid::new_v4();
+        let raw = concat!(
+            "From: finance@example.com\r\n",
+            "To: alice@example.com\r\n",
+            "Subject: Monthly Report\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B1\"\r\n\r\n",
+            "--B1\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "Please see attached.\r\n",
+            "--B1\r\n",
+            "Content-Type: text/csv; name=\"q4_revenue.csv\"\r\n",
+            "Content-Disposition: attachment; filename=\"q4_revenue.csv\"\r\n\r\n",
+            "region,amount\r\n",
+            "dhaka,987654\r\n",
+            "--B1--\r\n"
+        );
+        idx.index_raw_message("alice@example.com", mb, 7, raw.as_bytes())
+            .unwrap();
+
+        let by_name = idx
+            .search(&FtsQuery::new("alice@example.com", "q4_revenue"))
+            .unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].uid, 7);
+
+        let by_content = idx
+            .search(&FtsQuery::new("alice@example.com", "987654"))
+            .unwrap();
+        assert_eq!(by_content.len(), 1);
+        assert_eq!(by_content[0].uid, 7);
     }
 }

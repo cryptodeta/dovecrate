@@ -12,7 +12,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
+chrono.workspace = true
+dovecrate-sieve.workspace = true
 bytes.workspace = true
 dovecrate-fts.workspace = true
 dovecrate-store.workspace = true

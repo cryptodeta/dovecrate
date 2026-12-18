@@ -8,6 +8,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::acl::{AclEntry, AclRight, AclRights};
 use crate::blob::BlobStore;
 use crate::error::{StoreError, StoreResult};
 use crate::events::{EventBus, StoreEvent};
@@ -15,9 +16,9 @@ use crate::headers::{extract_body_text, parse_headers};
 use crate::memory::{normalize_account, normalize_mailbox_name};
 use crate::store::MailStore;
 use crate::types::{
-    AppendRequest, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId,
-    MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse,
-    StoredMessage,
+    AppendRequest, ConditionalStoreResult, Flag, FlagOperation, FlagUpdate, Mailbox, MailboxId,
+    MailboxStatus, MessageId, MessageMeta, ParsedHeaders, QuotaUsage, SearchQuery,
+    SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Production PostgreSQL `MailStore` backed by `sqlx::PgPool` and a content-addressed `BlobStore`.
@@ -1206,6 +1207,18 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             .await?;
 
         highest_modseq += 1;
+        for &uid in &uids {
+            sqlx::query(
+                "INSERT INTO vanished_messages (mailbox_id, uid, expunge_modseq)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (mailbox_id, uid) DO UPDATE SET expunge_modseq = EXCLUDED.expunge_modseq",
+            )
+            .bind(mailbox_id)
+            .bind(i64::from(uid))
+            .bind(highest_modseq)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("UPDATE mailboxes SET highest_modseq = $2, updated_at = NOW() WHERE id = $1")
             .bind(mailbox_id)
             .bind(highest_modseq)
@@ -1531,5 +1544,235 @@ impl<B: BlobStore + 'static> MailStore for PgMailStore<B> {
             return Err(StoreError::ScriptNotFound(name.to_string()));
         }
         Ok(())
+    }
+
+    async fn rename_sieve_script(
+        &self,
+        account: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> StoreResult<()> {
+        let account_id = self.resolve_account_id(account).await?;
+        if old_name == new_name {
+            let exists: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM sieve_scripts WHERE account_id = $1 AND name = $2",
+            )
+            .bind(account_id)
+            .bind(old_name)
+            .fetch_optional(&self.pool)
+            .await?;
+            return exists
+                .map(|_| ())
+                .ok_or_else(|| StoreError::ScriptNotFound(old_name.to_string()));
+        }
+        let target_exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM sieve_scripts WHERE account_id = $1 AND name = $2")
+                .bind(account_id)
+                .bind(new_name)
+                .fetch_optional(&self.pool)
+                .await?;
+        if target_exists.is_some() {
+            return Err(StoreError::ScriptAlreadyExists(new_name.to_string()));
+        }
+        let res = sqlx::query(
+            "UPDATE sieve_scripts SET name = $3, updated_at = NOW() WHERE account_id = $1 AND name = $2",
+        )
+        .bind(account_id)
+        .bind(old_name)
+        .bind(new_name)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::ScriptNotFound(old_name.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn update_flags_unchangedsince(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        uids: &[u32],
+        update: FlagUpdate,
+        unchanged_since: u64,
+    ) -> StoreResult<ConditionalStoreResult> {
+        if uids.is_empty() {
+            return Ok(ConditionalStoreResult::default());
+        }
+        let existing = self.list_messages(account, mailbox_id).await?;
+        let mut eligible = Vec::new();
+        let mut modified_uids = Vec::new();
+        for &uid in uids {
+            if let Some(m) = existing.iter().find(|m| m.uid == uid) {
+                if m.modseq > unchanged_since {
+                    modified_uids.push(uid);
+                } else {
+                    eligible.push(uid);
+                }
+            }
+        }
+        let updated = if eligible.is_empty() {
+            Vec::new()
+        } else {
+            self.update_flags(account, mailbox_id, &eligible, update)
+                .await?
+        };
+        Ok(ConditionalStoreResult {
+            updated,
+            modified_uids,
+        })
+    }
+
+    async fn list_vanished_since(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        since_modseq: u64,
+    ) -> StoreResult<Vec<u32>> {
+        let _ = self.get_mailbox_by_id(account, mailbox_id).await?;
+        let rows: Vec<i64> = sqlx::query_scalar(
+            "SELECT uid FROM vanished_messages WHERE mailbox_id = $1 AND expunge_modseq > $2 ORDER BY uid ASC",
+        )
+        .bind(mailbox_id)
+        .bind(since_modseq as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|u| u as u32).collect())
+    }
+
+    async fn get_acl(&self, owner: &str, mailbox_id: MailboxId) -> StoreResult<Vec<AclEntry>> {
+        let _ = self.get_mailbox_by_id(owner, mailbox_id).await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT identifier, rights FROM mailbox_acls WHERE mailbox_id = $1 ORDER BY identifier ASC",
+        )
+        .bind(mailbox_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let owner_norm = normalize_account(owner);
+        let mut out = vec![AclEntry {
+            identifier: owner_norm.clone(),
+            rights: AclRights::all(),
+        }];
+        for (ident, rights_str) in rows {
+            if ident != owner_norm {
+                out.push(AclEntry {
+                    identifier: ident,
+                    rights: AclRights::parse_chars(&rights_str)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+        rights_spec: &str,
+    ) -> StoreResult<AclRights> {
+        let _ = self.get_mailbox_by_id(owner, mailbox_id).await?;
+        let ident = normalize_account(identifier);
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT rights FROM mailbox_acls WHERE mailbox_id = $1 AND identifier = $2",
+        )
+        .bind(mailbox_id)
+        .bind(&ident)
+        .fetch_optional(&self.pool)
+        .await?;
+        let current = match existing {
+            Some(s) => AclRights::parse_chars(&s)?,
+            None => AclRights::empty(),
+        };
+        let next = current.apply_modifier(rights_spec)?;
+        if next.is_empty() {
+            sqlx::query("DELETE FROM mailbox_acls WHERE mailbox_id = $1 AND identifier = $2")
+                .bind(mailbox_id)
+                .bind(&ident)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO mailbox_acls (mailbox_id, identifier, rights, updated_at)
+                 VALUES ($1, $2, $3, NOW())
+                 ON CONFLICT (mailbox_id, identifier) DO UPDATE
+                 SET rights = EXCLUDED.rights, updated_at = NOW()",
+            )
+            .bind(mailbox_id)
+            .bind(&ident)
+            .bind(next.to_rfc4314_string())
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(next)
+    }
+
+    async fn delete_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+    ) -> StoreResult<()> {
+        let _ = self.get_mailbox_by_id(owner, mailbox_id).await?;
+        let ident = normalize_account(identifier);
+        sqlx::query("DELETE FROM mailbox_acls WHERE mailbox_id = $1 AND identifier = $2")
+            .bind(mailbox_id)
+            .bind(&ident)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn my_rights(&self, requester: &str, mailbox_id: MailboxId) -> StoreResult<AclRights> {
+        let req = normalize_account(requester);
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT LOWER(a.email) FROM mailboxes m JOIN accounts a ON a.id = m.account_id WHERE m.id = $1",
+        )
+        .bind(mailbox_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(owner) = owner else {
+            return Err(StoreError::MailboxNotFound(mailbox_id.to_string()));
+        };
+        if owner == req {
+            return Ok(AclRights::all());
+        }
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT rights FROM mailbox_acls WHERE mailbox_id = $1 AND LOWER(identifier) IN ($2, 'anyone')",
+        )
+        .bind(mailbox_id)
+        .bind(&req)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut effective = AclRights::empty();
+        for r in rows {
+            effective = effective.union(&AclRights::parse_chars(&r)?);
+        }
+        Ok(effective)
+    }
+
+    async fn list_shared_mailboxes(&self, requester: &str) -> StoreResult<Vec<Mailbox>> {
+        let req = normalize_account(requester);
+        let rows = sqlx::query(
+            "SELECT DISTINCT m.id, LOWER(a.email) AS owner_email, m.name, m.special_use,
+                    m.uid_validity, m.next_uid, m.highest_modseq, m.subscribed, m.created_at, acl.rights
+             FROM mailboxes m
+             JOIN accounts a ON a.id = m.account_id
+             JOIN mailbox_acls acl ON acl.mailbox_id = m.id
+             WHERE LOWER(a.email) <> $1 AND LOWER(acl.identifier) IN ($1, 'anyone')
+             ORDER BY owner_email ASC, m.name ASC",
+        )
+        .bind(&req)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let rights_str: String = row.try_get("rights")?;
+            if AclRights::parse_chars(&rights_str)?.contains(AclRight::Lookup) {
+                let owner_email: String = row.try_get("owner_email")?;
+                out.push(row_to_mailbox(&owner_email, &row)?);
+            }
+        }
+        Ok(out)
     }
 }

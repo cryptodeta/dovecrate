@@ -2,11 +2,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
+use crate::acl::{AclEntry, AclRights};
 use crate::error::StoreResult;
 use crate::events::StoreEvent;
 use crate::types::{
-    AppendRequest, FlagUpdate, Mailbox, MailboxId, MailboxStatus, MessageId, MessageMeta,
-    QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
+    AppendRequest, ConditionalStoreResult, FlagUpdate, Mailbox, MailboxId, MailboxStatus,
+    MessageId, MessageMeta, QuotaUsage, SearchQuery, SieveScriptRecord, SpecialUse, StoredMessage,
 };
 
 /// Core async storage abstraction implemented by in-memory and PostgreSQL backends.
@@ -186,4 +187,56 @@ pub trait MailStore: Send + Sync + std::fmt::Debug {
 
     /// Deletes a named Sieve script.
     async fn delete_sieve_script(&self, account: &str, name: &str) -> StoreResult<()>;
+
+    /// Renames a named Sieve script (RFC 5804 RENAMESCRIPT), preserving active status.
+    async fn rename_sieve_script(
+        &self,
+        account: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> StoreResult<()>;
+
+    /// Updates flags only on UIDs whose current MODSEQ is <= unchanged_since (RFC 7162 CONDSTORE).
+    async fn update_flags_unchangedsince(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        uids: &[u32],
+        update: FlagUpdate,
+        unchanged_since: u64,
+    ) -> StoreResult<ConditionalStoreResult>;
+
+    /// Lists UIDs expunged from a mailbox at MODSEQ > since_modseq (RFC 7162 QRESYNC).
+    async fn list_vanished_since(
+        &self,
+        account: &str,
+        mailbox_id: MailboxId,
+        since_modseq: u64,
+    ) -> StoreResult<Vec<u32>>;
+
+    /// Returns all explicit RFC 4314 ACL entries on a mailbox.
+    async fn get_acl(&self, owner: &str, mailbox_id: MailboxId) -> StoreResult<Vec<AclEntry>>;
+
+    /// Sets or modifies an RFC 4314 ACL entry (+rights, -rights, or replacement) for identifier.
+    async fn set_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+        rights_spec: &str,
+    ) -> StoreResult<AclRights>;
+
+    /// Deletes an explicit RFC 4314 ACL entry for identifier.
+    async fn delete_acl(
+        &self,
+        owner: &str,
+        mailbox_id: MailboxId,
+        identifier: &str,
+    ) -> StoreResult<()>;
+
+    /// Computes the effective RFC 4314 rights requester holds on mailbox_id.
+    async fn my_rights(&self, requester: &str, mailbox_id: MailboxId) -> StoreResult<AclRights>;
+
+    /// Lists mailboxes owned by other accounts where requester has lookup (l) right.
+    async fn list_shared_mailboxes(&self, requester: &str) -> StoreResult<Vec<Mailbox>>;
 }
