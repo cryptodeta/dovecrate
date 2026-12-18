@@ -1,0 +1,19 @@
+[package]
+name = "dovecrate-imap"
+description = "Async Tokio IMAP4rev1/rev2 server for dovecrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+dovecrate-fts.workspace = true
+dovecrate-store.workspace = true
+tokio.workspace = true
+tracing.workspace = true
