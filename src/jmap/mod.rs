@@ -1400,7 +1400,7 @@ mod tests {
         let calls = jmap_resp["methodResponses"].as_array().unwrap();
         assert_eq!(calls.len(), 6);
         // Mailbox/get
-        assert!(!calls[0][1]["list"].as_array().unwrap().is_empty());
+        assert_ne!(calls[0][1]["list"].as_array().unwrap().len(), 0);
         // Email/query
         assert_eq!(calls[1][1]["ids"][0], meta.id.to_string());
         // Email/get resolved via #ids back-reference!
@@ -1485,7 +1485,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(!calls[2][1]["updated"].as_array().unwrap().is_empty());
+        assert_ne!(calls[2][1]["updated"].as_array().unwrap().len(), 0);
         assert!(calls[3][1]["updated"]
             .as_array()
             .unwrap()

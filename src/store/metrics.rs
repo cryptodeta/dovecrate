@@ -71,9 +71,15 @@ impl MetricsRegistry {
 
     fn dec_active(&self, protocol: MetricProtocol) {
         let counter = self.active_counter(protocol);
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(1).max(0))
-        });
+        let mut cur = counter.load(Ordering::Relaxed);
+        while let Err(next) = counter.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1).max(0),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     fn active_counter(&self, protocol: MetricProtocol) -> &AtomicI64 {

@@ -3,19 +3,10 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /build
 
-# Copy manifests first for dependency caching
+# Copy manifests and sources
 COPY Cargo.toml Cargo.lock ./
-COPY crates/dovecrate-store/Cargo.toml crates/dovecrate-store/Cargo.toml
-COPY crates/dovecrate-fts/Cargo.toml crates/dovecrate-fts/Cargo.toml
-COPY crates/dovecrate-sieve/Cargo.toml crates/dovecrate-sieve/Cargo.toml
-COPY crates/dovecrate-lmtp/Cargo.toml crates/dovecrate-lmtp/Cargo.toml
-COPY crates/dovecrate-imap/Cargo.toml crates/dovecrate-imap/Cargo.toml
-COPY crates/dovecrate-pop3/Cargo.toml crates/dovecrate-pop3/Cargo.toml
-COPY crates/dovecrate-jmap/Cargo.toml crates/dovecrate-jmap/Cargo.toml
-COPY crates/dovecrate-cli/Cargo.toml crates/dovecrate-cli/Cargo.toml
-
-# Copy full workspace sources and build release binary
-COPY crates crates
+COPY src src
+COPY migrations migrations
 RUN cargo build --release --locked --bin dovecrate
 
 FROM debian:bookworm-slim AS runtime
