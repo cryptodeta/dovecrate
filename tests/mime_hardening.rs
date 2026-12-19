@@ -142,7 +142,7 @@ Content-Disposition: attachment; filename*0*=utf-8''invoice_; filename*1*=42.pdf
     let nested_parsed = ParsedMime::parse_with_limits(nested.as_bytes(), &limits);
     assert!(nested_parsed.attachments.len() <= limits.max_parts);
     let bs = ParsedMime::imap_bodystructure(nested.as_bytes());
-    assert!(!bs.is_empty());
+    assert_ne!(bs.len(), 0);
 
     // 3. Part-count bomb (300 attachment parts) capped at max_parts
     let mut many_parts = String::from(

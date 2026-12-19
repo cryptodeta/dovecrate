@@ -422,7 +422,7 @@ mod tests {
         let hits = fts
             .search(&FtsQuery::new("alice@example.com", "invoice"))
             .unwrap();
-        assert!(hits.is_empty());
+        assert_eq!(hits.len(), 0);
     }
 
     #[test]
