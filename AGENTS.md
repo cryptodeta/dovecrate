@@ -16,14 +16,14 @@ Guide for AI coding agents and contributors working on **dovecrate** (the Rust I
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/dovecrate-store` | `MailStore` & `BlobStore` traits, in-memory store, `PgMailStore` (PostgreSQL migrations `0001_initial.sql` + `0002_acls_and_vanished.sql`), Argon2id auth, deep MIME parser, quotas, ACLs, QRESYNC vanished UIDs, Prometheus `MetricsRegistry`. |
-| `crates/dovecrate-fts` | Tantivy full-text search indexing & querying (headers, text/HTML bodies, attachment extraction). |
-| `crates/dovecrate-sieve` | RFC 5228 Sieve parser & interpreter (vacation, fileinto, reject, subaddress, regex, IMAPSieve hooks) and RFC 5804 ManageSieve TLS server. |
-| `crates/dovecrate-lmtp` | RFC 2033 LMTP local delivery server with subaddress (`user+tag@domain`) routing, Sieve execution, and quota enforcement. |
-| `crates/dovecrate-imap` | IMAP4rev2/IMAPS server: STARTTLS, IDLE, CONDSTORE, QRESYNC, MOVE, ACL, IMAPSieve, ESEARCH, SORT, THREAD, QUOTA, XOAUTH2. |
-| `crates/dovecrate-pop3` | POP3/POP3S (RFC 1939/2595) server with STARTTLS & implicit TLS. |
-| `crates/dovecrate-jmap` | JMAP Core & Mail (RFC 8620/8621) HTTP/JSON API, EventSource SSE, blob upload/download, submission, `/healthz` & `/metrics`. |
-| `crates/dovecrate-cli` | `dovecrate` binary: `serve`, `check-config`, etc. |
+| `src/store` | `MailStore` & `BlobStore` traits, in-memory store, `PgMailStore` (PostgreSQL migrations `0001_initial.sql` + `0002_acls_and_vanished.sql`), Argon2id auth, deep MIME parser, quotas, ACLs, QRESYNC vanished UIDs, Prometheus `MetricsRegistry`. |
+| `src/fts` | Tantivy full-text search indexing & querying (headers, text/HTML bodies, attachment extraction). |
+| `src/sieve` | RFC 5228 Sieve parser & interpreter (vacation, fileinto, reject, subaddress, regex, IMAPSieve hooks) and RFC 5804 ManageSieve TLS server. |
+| `src/lmtp` | RFC 2033 LMTP local delivery server with subaddress (`user+tag@domain`) routing, Sieve execution, and quota enforcement. |
+| `src/imap` | IMAP4rev2/IMAPS server: STARTTLS, IDLE, CONDSTORE, QRESYNC, MOVE, ACL, IMAPSieve, ESEARCH, SORT, THREAD, QUOTA, XOAUTH2. |
+| `src/pop3` | POP3/POP3S (RFC 1939/2595) server with STARTTLS & implicit TLS. |
+| `src/jmap` | JMAP Core & Mail (RFC 8620/8621) HTTP/JSON API, EventSource SSE, blob upload/download, submission, `/healthz` & `/metrics`. |
+| `src/main.rs` | `dovecrate` binary: `serve`, `check-config`, etc. |
 
 ## 3. Non-Negotiable Engineering & Security Invariants
 
@@ -51,7 +51,7 @@ Live PostgreSQL integration test:
 
 ```bash
 DATABASE_URL=postgres://dovecrate:dovecrate@127.0.0.1:5432/dovecrate_test \
-  cargo test -p dovecrate-store --test postgres_live -- --ignored --nocapture
+  cargo test --test postgres_live -- --ignored --nocapture
 ```
 
 ## 5. Release Process (`VERSION.md` Strict Semver Rule)
@@ -61,7 +61,7 @@ Releases are automated by `.github/workflows/release.yml` on push to `main`:
 - **Source of truth:** Root `VERSION.md` contains a single strict `X.Y.Z` semver line (e.g. `0.1.0`) and **must match** `[workspace.package].version` in `Cargo.toml`.
 - **Strict bump gate:** If `VERSION.md <= latest vX.Y.Z git tag`, CI skips cleanly without tagging or publishing.
 - **Never create git tags manually.** Bump `VERSION.md` and `Cargo.toml` together when ready to release.
-- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes all workspace crates in topological order (`dovecrate-store` -> `dovecrate-fts` -> `dovecrate-sieve` -> `dovecrate-lmtp` -> `dovecrate-imap` -> `dovecrate-jmap` -> `dovecrate-pop3` -> `dovecrate-cli`). Keep internal `[workspace.dependencies]` versions in sync with `VERSION.md`.
+- **crates.io Trusted Publishing (OIDC):** `.github/workflows/release.yml` authenticates via `rust-lang/crates-io-auth-action@v1` (`id-token: write`) with no long-lived API token secret and publishes the single `dovecrate` crate (`cargo publish --locked`). Keep `Cargo.toml` package version in sync with `VERSION.md`.
 
 ## 6. Porting & Progress Honesty Rules
 

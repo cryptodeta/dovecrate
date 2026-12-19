@@ -485,150 +485,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "dovecrate-cli"
+name = "dovecrate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
+ "base64",
+ "bytes",
+ "chrono",
  "clap",
- "dovecrate-fts",
- "dovecrate-imap",
- "dovecrate-jmap",
- "dovecrate-lmtp",
- "dovecrate-pop3",
- "dovecrate-sieve",
- "dovecrate-store",
- "rustls",
- "serde",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "dovecrate-fts"
-version = "0.1.0"
-dependencies = [
- "dovecrate-store",
- "mail-parser",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "dovecrate-imap"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "bytes",
- "chrono",
- "dovecrate-fts",
- "dovecrate-lmtp",
- "dovecrate-sieve",
- "dovecrate-store",
- "rcgen",
- "rustls",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "dovecrate-jmap"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64",
- "bytes",
- "chrono",
- "dovecrate-fts",
- "dovecrate-store",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "dovecrate-lmtp"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "dovecrate-fts",
- "dovecrate-sieve",
- "dovecrate-store",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "dovecrate-pop3"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bytes",
- "dovecrate-store",
- "rcgen",
- "rustls",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "dovecrate-sieve"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64",
- "chrono",
- "dovecrate-store",
- "rcgen",
- "regex",
- "rustls",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "dovecrate-store"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
  "flate2",
  "hex",
  "mail-parser",
  "rcgen",
+ "regex",
  "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
+ "tantivy",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "toml",
+ "tower",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "zstd",
 ]

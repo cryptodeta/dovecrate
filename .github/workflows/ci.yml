@@ -52,7 +52,7 @@ jobs:
       - name: Run live PostgreSQL integration tests
         env:
           DATABASE_URL: postgres://dovecrate:dovecrate@127.0.0.1:5432/dovecrate_test
-        run: cargo test -p dovecrate-store --test postgres_live -- --ignored --nocapture
+        run: cargo test --test postgres_live -- --ignored --nocapture
 
   docker:
     name: Docker Production Image

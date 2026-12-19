@@ -32,14 +32,20 @@
 
 | Crate | Description |
 | --- | --- |
-| `dovecrate-store` | `MailStore` / `BlobStore`, `PgMailStore` migrations, MIME parser, quotas, ACLs, metrics |
-| `dovecrate-fts` | Tantivy full-text search index for messages and attachments |
-| `dovecrate-sieve` | Sieve script engine, IMAPSieve hooks, and ManageSieve server |
-| `dovecrate-lmtp` | LMTP local mail delivery server |
-| `dovecrate-imap` | IMAP4rev2/IMAPS server with IDLE, CONDSTORE, QRESYNC, ACL, QUOTA |
-| `dovecrate-pop3` | POP3/POP3S server |
-| `dovecrate-jmap` | JMAP Core & Mail HTTP API, SSE events, `/healthz` & `/metrics` |
-| `dovecrate-cli` | `dovecrate` multi-protocol daemon CLI |
+| `src/store/` | `MailStore` / `BlobStore`, `PgMailStore` migrations, MIME parser, quotas, ACLs, metrics |
+| `src/fts/` | Tantivy full-text search index for messages and attachments |
+| `src/sieve/` | Sieve script engine, IMAPSieve hooks, and ManageSieve server |
+| `src/lmtp/` | LMTP local mail delivery server |
+| `src/imap/` | IMAP4rev2/IMAPS server with IDLE, CONDSTORE, QRESYNC, ACL, QUOTA |
+| `src/pop3/` | POP3/POP3S server |
+| `src/jmap/` | JMAP Core & Mail HTTP API, SSE events, `/healthz` & `/metrics` |
+| `src/main.rs` | `dovecrate` multi-protocol daemon CLI |
+
+## Install
+
+```bash
+cargo install dovecrate
+```
 
 ## Quick Start
 
@@ -87,7 +93,7 @@ Live PostgreSQL integration test:
 
 ```bash
 DATABASE_URL=postgres://dovecrate:dovecrate@127.0.0.1:5432/dovecrate_test \
-  cargo test -p dovecrate-store --test postgres_live -- --ignored --nocapture
+  cargo test --test postgres_live -- --ignored --nocapture
 ```
 
 ## Releases
