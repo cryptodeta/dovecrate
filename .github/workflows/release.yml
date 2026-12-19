@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Check VERSION.md Semver Gate
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.semver.outputs.should_release }}
+      version: ${{ steps.semver.outputs.version }}
+      tag: ${{ steps.semver.outputs.tag }}
+      major_minor: ${{ steps.semver.outputs.major_minor }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate VERSION.md against Cargo.toml and git tags
+        id: semver
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          version_path = pathlib.Path("VERSION.md")
+          if not version_path.is_file():
+              sys.exit("ERROR: VERSION.md not found at repository root.")
+
+          raw_lines = version_path.read_text(encoding="utf-8").splitlines()
+          version = ""
+          for line in raw_lines:
+              stripped = line.strip()
+              if stripped:
+                  version = stripped.lstrip("v")
+                  break
+
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              sys.exit(f"ERROR: VERSION.md must contain a strict X.Y.Z semver on its first non-empty line; got {version!r}")
+
+          cargo_data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = (
+              cargo_data.get("workspace", {}).get("package", {}).get("version")
+              or cargo_data.get("package", {}).get("version")
+          )
+          if cargo_version != version:
+              sys.exit(
+                  f"ERROR: Cargo.toml version ({cargo_version!r}) does not match VERSION.md ({version!r}). "
+                  "Keep both in sync before releasing."
+              )
+
+          tags_raw = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
+          semver_tags = []
+          for tag in tags_raw:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if m:
+                  semver_tags.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+          latest_tuple = max(semver_tags) if semver_tags else (0, 0, 0)
+          latest_tag = f"v{latest_tuple[0]}.{latest_tuple[1]}.{latest_tuple[2]}"
+
+          parts = tuple(int(p) for p in version.split("."))
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+
+          if parts <= latest_tuple:
+              print(
+                  f"Skipping release: VERSION.md ({version}) is <= latest released version ({latest_tag}). "
+                  "Bump VERSION.md to trigger a release."
+              )
+              with out_path.open("a", encoding="utf-8") as fh:
+                  fh.write("should_release=false\n")
+                  fh.write(f"version={version}\n")
+                  fh.write(f"tag=v{version}\n")
+                  fh.write(f"major_minor={parts[0]}.{parts[1]}\n")
+              sys.exit(0)
+
+          print(f"Release approved: VERSION.md ({version}) > latest released version ({latest_tag}).")
+          with out_path.open("a", encoding="utf-8") as fh:
+              fh.write("should_release=true\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"tag=v{version}\n")
+              fh.write(f"major_minor={parts[0]}.{parts[1]}\n")
+          PY
+
+  release:
+    name: Build, Publish GHCR Image & Create GitHub Release
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run quality gate
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          python3 tools/check.py --all
+
+      - name: Build release binary & bundle archive
+        env:
+          TAG: ${{ needs.check-version.outputs.tag }}
+        run: |
+          cargo build --release --locked --bin dovecrate
+          strip target/release/dovecrate
+          STAGE="dist/dovecrate-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE}"
+          cp target/release/dovecrate "${STAGE}/dovecrate"
+          cp dovecrate.example.toml README.md LICENSE VERSION.md "${STAGE}/"
+          tar -C dist -czf "dist/dovecrate-${TAG}-linux-x86_64.tar.gz" "dovecrate-${TAG}-linux-x86_64"
+          (cd dist && sha256sum "dovecrate-${TAG}-linux-x86_64.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/foisalislambd/dovecrate:${{ needs.check-version.outputs.tag }}
+            ghcr.io/foisalislambd/dovecrate:${{ needs.check-version.outputs.major_minor }}
+            ghcr.io/foisalislambd/dovecrate:latest
+          labels: |
+            org.opencontainers.image.version=${{ needs.check-version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create git tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check-version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+          fi
+          gh release create "${TAG}" \
+            "dist/dovecrate-${TAG}-linux-x86_64.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            --title "dovecrate ${TAG}" \
+            --generate-notes

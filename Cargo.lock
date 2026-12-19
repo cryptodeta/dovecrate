@@ -486,7 +486,7 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dovecrate-cli"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-fts"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "dovecrate-store",
  "mail-parser",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-imap"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-jmap"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-lmtp"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "dovecrate-fts",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-pop3"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "base64",
  "bytes",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-sieve"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "dovecrate-store"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
