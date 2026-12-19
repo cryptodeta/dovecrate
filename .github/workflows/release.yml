@@ -12,6 +12,7 @@ concurrency:
 permissions:
   contents: write
   packages: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -160,6 +161,38 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Authenticate with crates.io (Trusted Publishing OIDC)
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for crate in dovecrate-store dovecrate-fts dovecrate-sieve dovecrate-lmtp dovecrate-imap dovecrate-jmap dovecrate-pop3 dovecrate-cli; do
+            status=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "User-Agent: dovecrate-release-ci (https://github.com/foisalislambd/dovecrate)" \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+            if [ "${status}" = "200" ]; then
+              echo "Skipping ${crate} ${VERSION}: already published on crates.io."
+              continue
+            fi
+            echo "Publishing ${crate} ${VERSION} to crates.io..."
+            cargo publish -p "${crate}" --locked
+            # Wait for crates.io index propagation before publishing dependent crates
+            for i in $(seq 1 12); do
+              sleep 5
+              check=$(curl -s -o /dev/null -w "%{http_code}" \
+                -H "User-Agent: dovecrate-release-ci (https://github.com/foisalislambd/dovecrate)" \
+                "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+              if [ "${check}" = "200" ]; then
+                break
+              fi
+            done
+          done
 
       - name: Create git tag and GitHub Release
         env:

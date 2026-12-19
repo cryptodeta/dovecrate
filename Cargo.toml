@@ -23,13 +23,13 @@ keywords = ["imap", "pop3", "lmtp", "jmap", "sieve"]
 categories = ["network-programming", "email"]
 
 [workspace.dependencies]
-dovecrate-store = { path = "crates/dovecrate-store" }
-dovecrate-fts = { path = "crates/dovecrate-fts" }
-dovecrate-sieve = { path = "crates/dovecrate-sieve" }
-dovecrate-lmtp = { path = "crates/dovecrate-lmtp" }
-dovecrate-imap = { path = "crates/dovecrate-imap" }
-dovecrate-pop3 = { path = "crates/dovecrate-pop3" }
-dovecrate-jmap = { path = "crates/dovecrate-jmap" }
+dovecrate-store = { path = "crates/dovecrate-store", version = "0.1.0" }
+dovecrate-fts = { path = "crates/dovecrate-fts", version = "0.1.0" }
+dovecrate-sieve = { path = "crates/dovecrate-sieve", version = "0.1.0" }
+dovecrate-lmtp = { path = "crates/dovecrate-lmtp", version = "0.1.0" }
+dovecrate-imap = { path = "crates/dovecrate-imap", version = "0.1.0" }
+dovecrate-pop3 = { path = "crates/dovecrate-pop3", version = "0.1.0" }
+dovecrate-jmap = { path = "crates/dovecrate-jmap", version = "0.1.0" }
 
 anyhow = "1"
 async-trait = "0.1"
