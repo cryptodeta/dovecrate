@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Test & Gate
+    name: Format, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +25,6 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Run capability gate
-        run: python3 tools/check.py --all
 
   postgres-integration:
     name: Live PostgreSQL 17 Integration

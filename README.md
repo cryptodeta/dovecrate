@@ -1,109 +1,120 @@
 # dovecrate
 
+[![Crates.io](https://img.shields.io/crates/v/dovecrate.svg)](https://crates.io/crates/dovecrate)
+[![Docs.rs](https://docs.rs/dovecrate/badge.svg)](https://docs.rs/dovecrate)
 [![CI](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml/badge.svg)](https://github.com/foisalislambd/dovecrate/actions/workflows/ci.yml)
-[![Release](https://github.com/foisalislambd/dovecrate/actions/workflows/release.yml/badge.svg)](https://github.com/foisalislambd/dovecrate/actions/workflows/release.yml)
-[![Rust](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 
-**Memory-safe Rust IMAP4rev2, POP3, LMTP, Sieve/ManageSieve, JMAP & Tantivy FTS mail store** — built as the modern Dovecot replacement for the **[Mailox](https://github.com/foisalislambd/mailox)** mail server suite, and fully usable standalone.
+**dovecrate** is a modern, memory-safe Rust mail store and mailbox access server built with `#![forbid(unsafe_code)]`. It serves IMAP4rev2/IMAPS, POP3/POP3S, LMTP local delivery, ManageSieve filtering, JMAP over HTTP, and embedded Tantivy full-text search from a single binary backed by compressed filesystem blobs and PostgreSQL (or in-memory metadata for quick local setups).
 
----
+## Highlights
 
-## Ecosystem Role
+- **Complete mailbox protocols** — IMAP4rev2/IMAPS (IDLE, CONDSTORE, QRESYNC, MOVE, SPECIAL-USE, QUOTA), POP3/POP3S, LMTP, ManageSieve (RFC 5228), and JMAP (RFC 8620/8621).
+- **Embedded full-text search** — fast, zero-dependency Tantivy indexing right inside the daemon.
+- **Compressed mail storage** — content-addressed filesystem blob store with Zstd compression and PostgreSQL metadata (plus instant in-memory mode for local development).
 
-| Engine | Role | Replaces |
-| --- | --- | --- |
-| **[mailox](https://github.com/foisalislambd/mailox)** | Admin Console, API, Webmail, ACME/TLS, Watchdog | Mailcow UI + ACME |
-| **[mxwire](https://github.com/foisalislambd/mxwire)** | SMTP/SMTPS/Submission/LMTP MTA, Queue, DKIM, MTA-STS/DANE | Postfix |
-| **[mxshield](https://github.com/foisalislambd/mxshield)** | Anti-spam, SPF/DKIM/DMARC/ARC, Bayes, Attachment Inspector | Rspamd + Olefy |
-| **[dovecrate](https://github.com/foisalislambd/dovecrate)** *(this repo)* | IMAP4rev2, POP3, LMTP, Sieve/ManageSieve, JMAP, Tantivy FTS | Dovecot |
-| **[davbay](https://github.com/foisalislambd/davbay)** | CalDAV & CardDAV Groupware Server | SOGo DAV |
+## Quick Start
 
-## Capabilities & Supported RFCs
+### 1. Install via Cargo
 
-- **IMAP4rev2 & IMAPS:** RFC 9051 / RFC 3501, STARTTLS & implicit TLS (143/993), `IDLE` (RFC 2177), `CONDSTORE`/`QRESYNC` (RFC 7162), `MOVE` (RFC 6851), `ACL` (RFC 4314), `IMAPSieve` (RFC 6785), `ESEARCH`/`SORT`/`THREAD`, `QUOTA` (RFC 9208), `XOAUTH2`.
-- **JMAP Core & Mail:** RFC 8620 / RFC 8621 JSON API, back-references, blob upload/download, EventSource SSE push, and message submission (powers Mailox Webmail).
-- **LMTP & Sieve:** RFC 2033 LMTP local delivery with `+subaddress` routing, RFC 5228 Sieve filtering, and RFC 5804 ManageSieve (port 4190).
-- **POP3 & POP3S:** RFC 1939 / RFC 2595 with STARTTLS and implicit TLS (110/995).
-- **Full-Text Search:** Embedded **Tantivy** FTS indexing headers, bodies, and attachments.
-- **Storage & Observability:** In-memory or **PostgreSQL 17** (`PgMailStore`) + blob storage, Argon2id authentication, `/healthz` and Prometheus `/metrics`.
-
-## Workspace Crates (8 Crates)
-
-| Crate | Description |
-| --- | --- |
-| `src/store/` | `MailStore` / `BlobStore`, `PgMailStore` migrations, MIME parser, quotas, ACLs, metrics |
-| `src/fts/` | Tantivy full-text search index for messages and attachments |
-| `src/sieve/` | Sieve script engine, IMAPSieve hooks, and ManageSieve server |
-| `src/lmtp/` | LMTP local mail delivery server |
-| `src/imap/` | IMAP4rev2/IMAPS server with IDLE, CONDSTORE, QRESYNC, ACL, QUOTA |
-| `src/pop3/` | POP3/POP3S server |
-| `src/jmap/` | JMAP Core & Mail HTTP API, SSE events, `/healthz` & `/metrics` |
-| `src/main.rs` | `dovecrate` multi-protocol daemon CLI |
-
-## Install
+Available on [crates.io/crates/dovecrate](https://crates.io/crates/dovecrate):
 
 ```bash
 cargo install dovecrate
 ```
 
-## Quick Start
-
-### Docker (GHCR)
+### 2. Run with Docker
 
 ```bash
 docker pull ghcr.io/foisalislambd/dovecrate:latest
 docker run -d --name dovecrate \
-  -p 143:143 -p 993:993 -p 110:110 -p 995:995 -p 4190:4190 -p 8080:8080 \
-  -v $(pwd)/dovecrate.toml:/etc/dovecrate/dovecrate.toml:ro \
-  -e DOVECRATE_CONFIG=/etc/dovecrate/dovecrate.toml \
+  -p 143:143 -p 993:993 -p 110:110 -p 995:995 -p 24:24 -p 4190:4190 -p 8080:8080 \
+  -v $(pwd)/dovecrate.example.toml:/etc/dovecrate/dovecrate.toml:ro \
+  -v dovecrate_data:/var/lib/dovecrate \
   ghcr.io/foisalislambd/dovecrate:latest
 ```
 
-### Build from Source
+Check health:
 
 ```bash
-cargo build --release --locked --bin dovecrate
+curl http://localhost:8080/healthz
+```
+
+### 3. Build from Source
+
+```bash
+git clone https://github.com/foisalislambd/dovecrate.git
+cd dovecrate
+cargo build --release
+./target/release/dovecrate --help
+```
+
+## Easy Usage & Configuration Guide
+
+Copy the example configuration file:
+
+```bash
 cp dovecrate.example.toml dovecrate.toml
-
-# Start all configured listeners (IMAP, POP3, LMTP, ManageSieve, JMAP)
-./target/release/dovecrate --config dovecrate.toml serve
 ```
 
-## Ports & Endpoints
+Minimal `dovecrate.toml`:
 
-| Port | Protocol | Purpose |
-| --- | --- | --- |
-| `143/tcp` / `993/tcp` | IMAP / IMAPS | Mail client access (STARTTLS / implicit TLS) |
-| `110/tcp` / `995/tcp` | POP3 / POP3S | Legacy POP3 access (STARTTLS / implicit TLS) |
-| `24/tcp` | LMTP | Local mail delivery from `mxwire` (internal only) |
-| `4190/tcp` | ManageSieve | Remote Sieve filter management |
-| `8080/tcp` | HTTP / JMAP | JMAP API (`/.well-known/jmap`, `/jmap`), `GET /healthz`, `GET /metrics` |
+```toml
+[storage]
+data_dir = "./var/maildata"
+# Omit database_url for local in-memory metadata; set PostgreSQL URL for production:
+# database_url = "postgres://dovecrate:secret@localhost:5432/dovecrate"
 
-## Testing & Verification
+[listeners]
+imap_bind = "0.0.0.0:143"
+imaps_bind = "0.0.0.0:993"
+pop3_bind = "0.0.0.0:110"
+pop3s_bind = "0.0.0.0:995"
+lmtp_bind = "0.0.0.0:24"
+managesieve_bind = "0.0.0.0:4190"
+http_bind = "0.0.0.0:8080"
+```
+
+### Common CLI Commands
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-python3 tools/check.py --all
+# Validate your configuration file
+dovecrate --config dovecrate.toml check-config
+
+# Validate a Sieve filter script (RFC 5228)
+dovecrate check-sieve ./filters/default.sieve
+
+# Start all mailbox listeners (IMAP, POP3, LMTP, ManageSieve, JMAP)
+dovecrate --config dovecrate.toml serve
 ```
 
-Live PostgreSQL integration test:
+### Ports & Endpoints
 
-```bash
-DATABASE_URL=postgres://dovecrate:dovecrate@127.0.0.1:5432/dovecrate_test \
-  cargo test --test postgres_live -- --ignored --nocapture
-```
+| Port / Path | Purpose |
+| :--- | :--- |
+| `143` / `993` | IMAP4rev2 (STARTTLS) / IMAPS (implicit TLS) |
+| `110` / `995` | POP3 (STARTTLS) / POP3S (implicit TLS) |
+| `24` | LMTP local mail delivery |
+| `4190` | ManageSieve script management |
+| `8080` | JMAP API, `GET /healthz`, and `GET /metrics` |
 
-## Releases
+## The Mailox Suite
 
-Releases are driven by root `VERSION.md` (strict `X.Y.Z` semver). Pushing to `main` with a version strictly greater than the latest `vX.Y.Z` tag triggers `.github/workflows/release.yml` to run the full quality gate, publish `ghcr.io/foisalislambd/dovecrate`, and create a GitHub Release with tarball and `SHA256SUMS.txt`.
+Mailox is built as five focused, standalone Rust engines that work seamlessly together or independently:
 
-## Documentation
+| Engine | Crate | Role |
+| :--- | :--- | :--- |
+| **[mailox](https://github.com/foisalislambd/mailox)** | [`mailox`](https://crates.io/crates/mailox) | Control plane, Admin API & Web UI, Webmail, ACME TLS, Autodiscover, Watchdog, and Backup CLI |
+| **[mxwire](https://github.com/foisalislambd/mxwire)** | [`mxwire`](https://crates.io/crates/mxwire) | Async SMTP / MTA server, submission, outbound queue, DKIM signing, and MTA-STS / DANE |
+| **[mxshield](https://github.com/foisalislambd/mxshield)** | [`mxshield`](https://crates.io/crates/mxshield) | Anti-spam, SPF/DKIM/DMARC/ARC authentication, Bayes classifier, and MIME/macro security |
+| **[dovecrate](https://github.com/foisalislambd/dovecrate)** | [`dovecrate`](https://crates.io/crates/dovecrate) | Mail store, IMAP4rev2/IMAPS, POP3/POP3S, LMTP, ManageSieve, JMAP, and Tantivy full-text search |
+| **[davbay](https://github.com/foisalislambd/davbay)** | [`davbay`](https://crates.io/crates/davbay) | CalDAV, CardDAV, and WebDAV server for calendars, contacts, tasks, and iMIP scheduling |
 
-- [Operations Guide](docs/OPERATIONS.md) — configuration, ports, Prometheus metrics, Docker/systemd deployment & troubleshooting
-- [Architecture](docs/architecture.md)
-- [Configuration Reference](docs/configuration.md)
-- [Mailcow / Dovecot Comparison](docs/mailcow-comparison.md)
-- [Agent & Contributor Guide](AGENTS.md)
+## License
+
+Dual-licensed under either of:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+
+at your option.

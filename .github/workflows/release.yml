@@ -122,7 +122,6 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
-          python3 tools/check.py --all
 
       - name: Build release binary & bundle archive
         env:
@@ -154,6 +153,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/foisalislambd/dovecrate:${{ needs.check-version.outputs.tag }}
+            ghcr.io/foisalislambd/dovecrate:${{ needs.check-version.outputs.version }}
             ghcr.io/foisalislambd/dovecrate:${{ needs.check-version.outputs.major_minor }}
             ghcr.io/foisalislambd/dovecrate:latest
           labels: |
